@@ -39,19 +39,9 @@
 
 ## 系统架构全景
 
-```mermaid
-flowchart TD
-    Data["多源容灾数据层<br>(AkShare / BaoStock / TDX / Hithink)"] --> Guard["数据防线与双源对账<br>(偏差 >0.2% 熔断 / 跨进程健康)"]
-    Guard --> Panel["Parquet 时序底座<br>(流式列裁剪 <120MB)"]
-    Panel --> Factor["特征工程层<br>(Alpha158 .shift(1) + PIT 财务 + 本地 CYQ/CMF-20)"]
-    Factor --> Model["LightGBM Huber 排序器<br>(alpha=0.9 / 5日 Purge Walk-Forward)"]
-    Model --> Strategy["策略与门禁层<br>(10重门禁 / 申万一级行业互斥 / Top-8~15 缓冲带 / Sniper 点位)"]
-    Intel["24h 舆情与公告排雷<br>(东财 / 巨潮 + 可选离线 LLM 审计)"] --> Risk
-    Strategy --> Risk["风控守护层<br>(MarketLight 20MA / T+1 两路 -8% 止损 / 09:26 跳空校准)"]
-    Risk --> Ledger["双账本持久化<br>(SQLite + 原子 JSON)"]
-    Ledger --> Web["7-Tab Streamlit 控制台<br>(端口 8601 / PBKDF2 认证)"]
-    Risk --> Feishu["飞书实时推送<br>(调仓 / 止损 / 心跳 / Grade-A 告警)"]
-```
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="AIStock 系统架构全景" width="100%" />
+</p>
 
 ---
 
@@ -59,15 +49,15 @@ flowchart TD
 
 默认监听端口 `8601`，需登录后访问：
 
-| Tab | 名称 | 核心能力 |
+| 编号 | 面板名称 | 核心能力 |
 | :--- | :--- | :--- |
-| Tab 1 | 📊 资产看板与持仓雷达 | 账户总资产/现金/浮盈看板、三大指数 `MarketLight` 状态、在手持仓 T+1 锁态与止损安全垫、盘中监控开关、自选股看板与体检证据 |
-| Tab 2 | ⚙️ 系统参数与策略配置 | 股价上限、目标仓位、止损阈值、缓冲带、周中补位、飞书 Webhook/关键词/心跳及同花顺/LLM 接口热配置与测试 |
-| Tab 3 | 📈 AI 选股与截面预测透视 | 全市场 Top-20 打分榜、排除原因透明标签、多策略共振与 Sniper 狙击点位、手动重打分及单票体检 |
-| Tab 4 | 📰 舆情公告与风控研判台 | 东财 7x24 / 巨潮 24h 公告排雷结果、自选股 A-D 评级与风控研判证据链溯源 |
-| Tab 5 | 📝 调仓执行与回执确认中心 | 待办调仓清单、成交回执录入（整手校验与税费试算）、原子覆盖实盘账本与应急现金校准 |
-| Tab 6 | 🛡️ 数据管理与通达信对账中心 | 行情与 PIT 财务同步状态、双源对账明细、熔断器健康面板及低内存安全重训提示 |
-| Tab 7 | 📋 任务调度与运行日志监控 | 8 阶段定时任务执行状态追踪与运行日志实时查看 |
+| <code>Tab&nbsp;1</code> | 📊&nbsp;资产看板 | 账户总资产/现金/浮盈看板、三大指数 `MarketLight` 状态、在手持仓 T+1 锁态与止损安全垫、盘中监控开关、自选股看板与体检证据 |
+| <code>Tab&nbsp;2</code> | ⚙️&nbsp;参数配置 | 股价上限、目标仓位、止损阈值、缓冲带、周中补位、飞书 Webhook/关键词/心跳及同花顺/LLM 接口热配置与测试 |
+| <code>Tab&nbsp;3</code> | 📈&nbsp;AI&nbsp;选股 | 全市场 Top-20 打分榜、排除原因透明标签、多策略共振与 Sniper 狙击点位、手动重打分及单票体检 |
+| <code>Tab&nbsp;4</code> | 📰&nbsp;舆情风控 | 东财 7x24 / 巨潮 24h 公告排雷结果、自选股 A-D 评级与风控研判证据链溯源 |
+| <code>Tab&nbsp;5</code> | 📝&nbsp;调仓回执 | 待办调仓清单、成交回执录入（整手校验与税费试算）、原子覆盖实盘账本与应急现金校准 |
+| <code>Tab&nbsp;6</code> | 🛡️&nbsp;数据对账 | 行情与 PIT 财务同步状态、双源对账明细、熔断器健康面板及低内存安全重训提示 |
+| <code>Tab&nbsp;7</code> | 📋&nbsp;调度日志 | 8 阶段定时任务执行状态追踪与运行日志实时查看 |
 
 ---
 
@@ -75,16 +65,16 @@ flowchart TD
 
 所有交易日任务自动对接中国 A 股法定交易日历（`exchange-calendars` `XSHG`）：
 
-| 任务 ID | 调度时间 | 频率 | 职责说明 |
+| 任务&nbsp;ID | 调度时间 | 频率 | 职责说明 |
 | :--- | :--- | :--- | :--- |
-| `weekend_retrain` | 周日 `20:00` | 每周 | 校验可用内存（`< 2500 MB` 自动拦截），执行周末模型增量重训 |
-| `weekly_decision` | 工作日 `09:12` | 交易日 | 截面打分、10 重门禁过滤、行业互斥与缓冲带计算，生成调仓建议 |
-| `next_day_auction` | 工作日 `09:15` | 交易日 | T 日新仓隔夜破位集合竞价强平指令推送 |
-| `weekly_rebalance` | 工作日 `09:26` | 交易日 | 基于实时开盘快照执行跳空幅度校准（`<= -3%` 或 `>= +5%` 拦截替补）并推送飞书卡片 |
-| `intraday_monitor` | 盘中每 `60s` | 实时轮询 | 持仓 `-8%` 硬止损守护、快照滞后检测、5 分钟心跳及自选股狙击触发/失效告警 |
-| `tdx_sync_quotes` | 工作日 `15:05` | 交易日 | 盘后通达信日线收盘行情快速落盘 |
-| `sync_data` | 工作日 `17:30` | 交易日 | 多源收盘数据同步、AkShare vs TDX 双源交叉对账（容差 `0.2%`）与财务更新 |
-| `circuit_breaker_check` | 工作日 `18:00` | 交易日 | 三大指数 20MA `MarketLight` 核算、在手持仓体检与公告排雷证据落盘 |
+| `weekend_retrain` | 周日&nbsp;<code>20:00</code> | 每周 | 校验可用内存（`< 2500 MB` 自动拦截），执行周末模型增量重训 |
+| `weekly_decision` | 工作日&nbsp;<code>09:12</code> | 交易日 | 截面打分、10 重门禁过滤、行业互斥与缓冲带计算，生成调仓建议 |
+| `next_day_auction` | 工作日&nbsp;<code>09:15</code> | 交易日 | T 日新仓隔夜破位集合竞价强平指令推送 |
+| `weekly_rebalance` | 工作日&nbsp;<code>09:26</code> | 交易日 | 基于实时开盘快照执行跳空幅度校准（`<= -3%` 或 `>= +5%` 拦截替补）并推送飞书卡片 |
+| `intraday_monitor` | 盘中每&nbsp;<code>60s</code> | 实时轮询 | 持仓 `-8%` 硬止损守护、快照滞后检测、5 分钟心跳及自选股狙击触发/失效告警 |
+| `tdx_sync_quotes` | 工作日&nbsp;<code>15:05</code> | 交易日 | 盘后通达信日线收盘行情快速落盘 |
+| `sync_data` | 工作日&nbsp;<code>17:30</code> | 交易日 | 多源收盘数据同步、AkShare vs TDX 双源交叉对账（容差 `0.2%`）与财务更新 |
+| `circuit_breaker_check` | 工作日&nbsp;<code>18:00</code> | 交易日 | 三大指数 20MA `MarketLight` 核算、在手持仓体检与公告排雷证据落盘 |
 
 ---
 
@@ -95,6 +85,8 @@ AIStock/
 ├── config/
 │   └── sw_industry.json               # 申万一级行业映射表
 ├── docs/
+│   ├── assets/
+│   │   └── architecture.svg           # 暗黑量化终端风系统架构全景图
 │   ├── manual/                        # 用户操作手册
 │   ├── plan/                          # 架构与迭代实施计划
 │   └── superpowers/                   # Web 认证设计与实施规范

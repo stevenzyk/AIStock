@@ -1,0 +1,375 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 848" width="1200" height="848">
+  <defs>
+    <!-- Canvas & Surface Gradients -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="50%" stop-color="#0A1020"/>
+      <stop offset="100%" stop-color="#0D1428"/>
+    </linearGradient>
+    <linearGradient id="headerLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.8"/>
+      <stop offset="35%" stop-color="#A78BFA" stop-opacity="0.7"/>
+      <stop offset="70%" stop-color="#FB7185" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.8"/>
+    </linearGradient>
+    <linearGradient id="logoGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+
+    <!-- Ambient Radial Glows -->
+    <radialGradient id="glowCyan" cx="18%" cy="14%" r="36%">
+      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowViolet" cx="38%" cy="52%" r="34%">
+      <stop offset="0%" stop-color="#8B5CF6" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRose" cx="84%" cy="32%" r="30%">
+      <stop offset="0%" stop-color="#F43F5E" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#F43F5E" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowTeal" cx="72%" cy="88%" r="34%">
+      <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#14B8A6" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle Dot Grid -->
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.38"/>
+    </pattern>
+
+    <!-- Panel Fill Gradients -->
+    <linearGradient id="cardDark" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#11192E" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#0C1324" stop-opacity="0.96"/>
+    </linearGradient>
+    <linearGradient id="innerCard" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#16213A" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#10182C" stop-opacity="0.92"/>
+    </linearGradient>
+
+    <!-- Border Gradients -->
+    <linearGradient id="bCyan" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0.32"/>
+    </linearGradient>
+    <linearGradient id="bBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0.32"/>
+    </linearGradient>
+    <linearGradient id="bViolet" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#6D28D9" stop-opacity="0.38"/>
+    </linearGradient>
+    <linearGradient id="bAmber" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#D97706" stop-opacity="0.32"/>
+    </linearGradient>
+    <linearGradient id="bRose" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FB7185" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#BE123C" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="bEmerald" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.32"/>
+    </linearGradient>
+    <linearGradient id="bTeal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#0F766E" stop-opacity="0.34"/>
+    </linearGradient>
+
+    <!-- Soft Glow Filter -->
+    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="3" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Arrowhead Markers -->
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#60A5FA"/>
+    </marker>
+    <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#A78BFA"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#FBBF24"/>
+    </marker>
+    <marker id="arrRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#FB7185"/>
+    </marker>
+    <marker id="arrEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M1 1.5 L9 5 L1 8.5 z" fill="#2DD4BF"/>
+    </marker>
+
+    <style>
+      .sans { font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif; }
+      .mono { font-family: Consolas, 'Cascadia Code', 'JetBrains Mono', monospace; }
+      .layer-tag { font-size: 11.5px; font-weight: 700; letter-spacing: 0.4px; }
+      .card-title { font-size: 13.5px; font-weight: 700; fill: #F1F5F9; }
+      .card-sub { font-size: 11.2px; fill: #94A3B8; }
+      .card-sub2 { font-size: 10.8px; fill: #7C8CA3; }
+      .pill-txt { font-size: 10.6px; font-weight: 600; }
+      .edge-lbl { font-size: 10px; font-weight: 600; }
+    </style>
+  </defs>
+
+  <!-- Background & Outer Frame -->
+  <rect x="8" y="8" width="1184" height="832" rx="20" fill="url(#bgGrad)" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="8" y="8" width="1184" height="832" rx="20" fill="url(#dotGrid)"/>
+  <rect x="8" y="8" width="1184" height="832" rx="20" fill="url(#glowCyan)"/>
+  <rect x="8" y="8" width="1184" height="832" rx="20" fill="url(#glowViolet)"/>
+  <rect x="8" y="8" width="1184" height="832" rx="20" fill="url(#glowRose)"/>
+  <rect x="8" y="8" width="1184" height="832" rx="20" fill="url(#glowTeal)"/>
+
+  <!-- ==================== HEADER ==================== -->
+  <!-- Logo Mark -->
+  <rect x="40" y="27" width="44" height="44" rx="12" fill="url(#logoGrad)" filter="url(#softGlow)"/>
+  <polyline points="49,60 56,51 62,55 70,40 76,45" fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="70" cy="40" r="2.6" fill="#FDE047"/>
+
+  <text x="98" y="48" class="sans" font-size="24" font-weight="800" fill="#F8FAFC" letter-spacing="0.5">AIStock</text>
+  <text x="200" y="47" class="mono" font-size="11" font-weight="600" fill="#38BDF8">QUANT ARCHITECTURE</text>
+  <text x="98" y="68" class="sans" font-size="12.5" fill="#94A3B8">中国 A 股 5 万元小资金 AI 量化实战系统 · 全链路分层架构全景</text>
+
+  <!-- Header Metric Pills -->
+  <g transform="translate(616, 36)">
+    <rect x="0" y="0" width="156" height="27" rx="13.5" fill="#1E1B4B" fill-opacity="0.85" stroke="#A78BFA" stroke-opacity="0.7" stroke-width="1"/>
+    <circle cx="14" cy="13.5" r="3" fill="#A78BFA"/>
+    <text x="24" y="17.5" class="mono pill-txt" fill="#DDD6FE">LightGBM Huber α=0.9</text>
+
+    <rect x="166" y="0" width="122" height="27" rx="13.5" fill="#082F49" fill-opacity="0.85" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1"/>
+    <circle cx="180" cy="13.5" r="3" fill="#38BDF8"/>
+    <text x="190" y="17.5" class="mono pill-txt" fill="#BAE6FD">PyArrow &lt;120MB</text>
+
+    <rect x="298" y="0" width="132" height="27" rx="13.5" fill="#451A03" fill-opacity="0.8" stroke="#FBBF24" stroke-opacity="0.7" stroke-width="1"/>
+    <circle cx="312" cy="13.5" r="3" fill="#FBBF24"/>
+    <text x="322" y="17.5" class="sans pill-txt" fill="#FDE68A">5W 免5 · 跨行业双票</text>
+
+    <rect x="440" y="0" width="104" height="27" rx="13.5" fill="#042F2E" fill-opacity="0.85" stroke="#2DD4BF" stroke-opacity="0.7" stroke-width="1"/>
+    <circle cx="454" cy="13.5" r="3" fill="#2DD4BF"/>
+    <text x="464" y="17.5" class="mono pill-txt" fill="#99F6E4">Zero MQ/DB</text>
+  </g>
+
+  <line x1="40" y1="84" x2="1160" y2="84" stroke="url(#headerLine)" stroke-width="1.2" opacity="0.75"/>
+
+  <!-- ==================== L1 · 数据采集与三道防线 ==================== -->
+  <rect x="40" y="98" width="1120" height="108" rx="14" fill="url(#cardDark)" stroke="url(#bCyan)" stroke-width="1.4"/>
+  <rect x="56" y="108" width="176" height="22" rx="6" fill="#0C4A6E" fill-opacity="0.85" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="0.8"/>
+  <text x="66" y="123" class="sans layer-tag" fill="#7DD3FC">L1 · 数据采集与三道防线</text>
+  <text x="1142" y="123" text-anchor="end" class="mono" font-size="10.5" fill="#64748B">MULTI-SOURCE INGESTION &amp; RECONCILIATION</text>
+
+  <!-- L1 Card 1 -->
+  <rect x="56" y="138" width="356" height="56" rx="10" fill="url(#innerCard)" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="56" y="138" width="4" height="56" rx="2" fill="#38BDF8"/>
+  <text x="72" y="159" class="sans card-title">多源容灾行情采集</text>
+  <text x="72" y="179" class="sans card-sub">AkShare · BaoStock · TDX (mootdx 免客户端) · 同花顺 · 腾讯/新浪</text>
+
+  <!-- L1 Card 2 -->
+  <rect x="428" y="138" width="356" height="56" rx="10" fill="url(#innerCard)" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="428" y="138" width="4" height="56" rx="2" fill="#0EA5E9"/>
+  <text x="444" y="159" class="sans card-title">双源对账与物理防线</text>
+  <text x="444" y="179" class="sans card-sub">17:30 偏差 &gt;0.2% 熔断 · 快照滞后 &gt;180s 暂停 · 跨进程健康</text>
+
+  <!-- L1 Card 3 (Intel / Rose) -->
+  <rect x="800" y="138" width="344" height="56" rx="10" fill="#1F1222" fill-opacity="0.92" stroke="#FB7185" stroke-opacity="0.48" stroke-width="1"/>
+  <rect x="800" y="138" width="4" height="56" rx="2" fill="#FB7185"/>
+  <text x="816" y="159" class="sans card-title">24h 官方情报与公告源</text>
+  <text x="816" y="179" class="sans card-sub">东财 7×24 · 巨潮公告 · secCode 主体校验 · 离线 LLM 只读</text>
+
+  <!-- ==================== L2 · 时序底座与特征工程 ==================== -->
+  <rect x="40" y="236" width="752" height="112" rx="14" fill="url(#cardDark)" stroke="url(#bBlue)" stroke-width="1.4"/>
+  <rect x="56" y="246" width="174" height="22" rx="6" fill="#1E3A8A" fill-opacity="0.75" stroke="#60A5FA" stroke-opacity="0.55" stroke-width="0.8"/>
+  <text x="66" y="261" class="sans layer-tag" fill="#93C5FD">L2 · 时序底座与特征工程</text>
+  <text x="774" y="261" text-anchor="end" class="mono" font-size="10.5" fill="#64748B">PARQUET &amp; CAUSAL FACTORS</text>
+
+  <!-- L2 Sub-card 1 -->
+  <rect x="56" y="276" width="256" height="60" rx="10" fill="url(#innerCard)" stroke="#60A5FA" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="56" y="276" width="4" height="60" rx="2" fill="#60A5FA"/>
+  <text x="72" y="297" class="sans card-title">Parquet 列式时序底座</text>
+  <text x="72" y="314" class="mono card-sub" font-size="10.8">PyArrow iter_batches 流式列裁剪</text>
+  <text x="72" y="329" class="sans card-sub2">推理峰值内存严格控制在 &lt;120 MB</text>
+
+  <!-- L2 Sub-card 2 -->
+  <rect x="328" y="276" width="448" height="60" rx="10" fill="url(#innerCard)" stroke="#60A5FA" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="328" y="276" width="4" height="60" rx="2" fill="#3B82F6"/>
+  <text x="344" y="297" class="sans card-title">严格因果 · 无未来函数特征矩阵</text>
+  <text x="344" y="314" class="sans card-sub">Alpha158 全量 .shift(1) · PIT 通达信财务按披露日向后截断对齐</text>
+  <text x="344" y="329" class="sans card-sub2">本地流式 CYQ 筹码集中度 &amp; CMF-20（仅风险标注，不做硬过滤）</text>
+
+  <!-- ==================== L3 · AI 排序引擎 ==================== -->
+  <rect x="40" y="378" width="752" height="116" rx="14" fill="url(#cardDark)" stroke="url(#bViolet)" stroke-width="1.5"/>
+  <rect x="56" y="388" width="128" height="22" rx="6" fill="#3B0764" fill-opacity="0.82" stroke="#A78BFA" stroke-opacity="0.6" stroke-width="0.8"/>
+  <text x="66" y="403" class="sans layer-tag" fill="#DDD6FE">L3 · AI 排序引擎</text>
+  <text x="774" y="403" text-anchor="end" class="sans" font-size="10.8" font-weight="600" fill="#C4B5FD">实盘截面打分唯一内核 · 本地 CPU 推理</text>
+
+  <rect x="56" y="416" width="720" height="64" rx="10" fill="#171530" fill-opacity="0.95" stroke="#A78BFA" stroke-opacity="0.48" stroke-width="1"/>
+  <rect x="56" y="416" width="4" height="64" rx="2" fill="#A78BFA"/>
+  <text x="74" y="438" class="sans card-title" font-size="14">LightGBM Huber 排序内核  (objective = "huber", α = 0.9)</text>
+
+  <!-- 4 Metric Pills inside L3 -->
+  <g transform="translate(74, 449)">
+    <rect x="0" y="0" width="158" height="22" rx="11" fill="#2E1065" stroke="#A78BFA" stroke-opacity="0.55" stroke-width="0.8"/>
+    <text x="79" y="14.5" text-anchor="middle" class="sans pill-txt" fill="#EDE9FE">T+1开 → T+5收超额</text>
+
+    <rect x="169" y="0" width="180" height="22" rx="11" fill="#2E1065" stroke="#A78BFA" stroke-opacity="0.55" stroke-width="0.8"/>
+    <text x="259" y="14.5" text-anchor="middle" class="mono pill-txt" fill="#EDE9FE">5日 Purge Walk-Forward</text>
+
+    <rect x="360" y="0" width="144" height="22" rx="11" fill="#2E1065" stroke="#A78BFA" stroke-opacity="0.55" stroke-width="0.8"/>
+    <text x="432" y="14.5" text-anchor="middle" class="sans pill-txt" fill="#EDE9FE">全市场截面标准化</text>
+
+    <rect x="515" y="0" width="171" height="22" rx="11" fill="#3F1124" stroke="#FB7185" stroke-opacity="0.6" stroke-width="0.8"/>
+    <text x="600.5" y="14.5" text-anchor="middle" class="sans pill-txt" fill="#FECDD3">严禁 LLM 直接打分下单</text>
+  </g>
+
+  <!-- ==================== L4 · 选股门禁与交易策略 ==================== -->
+  <rect x="40" y="522" width="752" height="122" rx="14" fill="url(#cardDark)" stroke="url(#bAmber)" stroke-width="1.4"/>
+  <rect x="56" y="532" width="174" height="22" rx="6" fill="#451A03" fill-opacity="0.85" stroke="#FBBF24" stroke-opacity="0.58" stroke-width="0.8"/>
+  <text x="66" y="547" class="sans layer-tag" fill="#FDE68A">L4 · 选股门禁与交易策略</text>
+  <text x="774" y="547" text-anchor="end" class="sans" font-size="10.8" font-weight="600" fill="#FCD34D">5 万元“免 5”微观结构约束 · 整手向下取整</text>
+
+  <!-- L4 Sub-card 1 -->
+  <rect x="56" y="562" width="336" height="68" rx="10" fill="url(#innerCard)" stroke="#FBBF24" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="56" y="562" width="4" height="68" rx="2" fill="#F59E0B"/>
+  <text x="72" y="584" class="sans card-title">10 重准入硬门禁</text>
+  <text x="72" y="603" class="sans card-sub">股价 ≤30元 · 上市 ≥180日 · 剔除 ST 与停牌</text>
+  <text x="72" y="619" class="sans card-sub2">负债/商誉排雷 · cashflow≥-4% · 5日乖离防追高</text>
+
+  <!-- L4 Sub-card 2 -->
+  <rect x="408" y="562" width="368" height="68" rx="10" fill="url(#innerCard)" stroke="#FBBF24" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="408" y="562" width="4" height="68" rx="2" fill="#FBBF24"/>
+  <text x="424" y="584" class="sans card-title">组合构建与执行优化</text>
+  <text x="424" y="603" class="sans card-sub">申万一级行业强制互斥 · Top-8 / Top-15 动态缓冲带</text>
+  <text x="424" y="619" class="sans card-sub2">周一 09:26 跳空校准 · 周中补位 · Sniper 四维点位</text>
+
+  <!-- ==================== L5 · 立体风控与排雷护盾 ==================== -->
+  <rect x="828" y="236" width="332" height="258" rx="14" fill="url(#cardDark)" stroke="url(#bRose)" stroke-width="1.4"/>
+  <rect x="844" y="246" width="174" height="22" rx="6" fill="#4C0519" fill-opacity="0.88" stroke="#FB7185" stroke-opacity="0.6" stroke-width="0.8"/>
+  <text x="854" y="261" class="sans layer-tag" fill="#FECDD3">L5 · 立体风控与排雷护盾</text>
+
+  <!-- L5 Inner 1 -->
+  <rect x="844" y="276" width="300" height="62" rx="10" fill="#1F1222" fill-opacity="0.92" stroke="#FB7185" stroke-opacity="0.38" stroke-width="1"/>
+  <rect x="844" y="276" width="4" height="62" rx="2" fill="#FB7185"/>
+  <text x="860" y="297" class="sans card-title">三大指数 MarketLight (18:00)</text>
+  <text x="860" y="314" class="sans card-sub">20MA 趋势状态机 · 冻结买入指令</text>
+  <text x="860" y="329" class="sans card-sub2">共振破位强平 · 逆势强股缩紧止损至 -4%</text>
+
+  <!-- L5 Inner 2 -->
+  <rect x="844" y="348" width="300" height="62" rx="10" fill="#1F1222" fill-opacity="0.92" stroke="#FB7185" stroke-opacity="0.38" stroke-width="1"/>
+  <rect x="844" y="348" width="4" height="62" rx="2" fill="#F43F5E"/>
+  <text x="860" y="369" class="sans card-title">T+1 两路 -8% 硬止损分流</text>
+  <text x="860" y="386" class="sans card-sub">底仓 60s 盘中市价清仓 · 新仓 09:15 强平</text>
+  <text x="860" y="401" class="sans card-sub2">A2 保本止损单调锁定 · 滞后 &gt;180s 保护</text>
+
+  <!-- L5 Inner 3 -->
+  <rect x="844" y="420" width="300" height="62" rx="10" fill="#1F1222" fill-opacity="0.92" stroke="#FB7185" stroke-opacity="0.38" stroke-width="1"/>
+  <rect x="844" y="420" width="4" height="62" rx="2" fill="#E11D48"/>
+  <text x="860" y="441" class="sans card-title">24h 负向排雷 &amp; 自选 A-D 评级</text>
+  <text x="860" y="458" class="sans card-sub">原始公告标题 / 时间 / 链接可溯源证据</text>
+  <text x="860" y="473" class="sans card-sub2">狙击点位触发与失效实时拦截告警</text>
+
+  <!-- ==================== 云边协同 · 低内存护栏 ==================== -->
+  <rect x="828" y="522" width="332" height="122" rx="14" fill="url(#cardDark)" stroke="url(#bEmerald)" stroke-width="1.4"/>
+  <rect x="844" y="532" width="160" height="22" rx="6" fill="#064E3B" fill-opacity="0.88" stroke="#34D399" stroke-opacity="0.58" stroke-width="0.8"/>
+  <text x="854" y="547" class="sans layer-tag" fill="#A7F3D0">云边协同 · 低内存护栏</text>
+
+  <rect x="844" y="562" width="300" height="68" rx="10" fill="#0B2220" fill-opacity="0.92" stroke="#34D399" stroke-opacity="0.4" stroke-width="1"/>
+  <rect x="844" y="562" width="4" height="68" rx="2" fill="#34D399"/>
+  <text x="860" y="584" class="sans card-title">1.7 GB 云端物理护栏</text>
+  <text x="860" y="603" class="mono card-sub" font-size="10.8">system_guard.py 硬拦截 &lt;2500MB 重训</text>
+  <text x="860" y="619" class="sans card-sub2">云端拉数 → 本机8线程重训 → 质检 → 回传模型</text>
+
+  <!-- ==================== L6 · 双账本、调度与多端触达 ==================== -->
+  <rect x="40" y="674" width="1120" height="130" rx="14" fill="url(#cardDark)" stroke="url(#bTeal)" stroke-width="1.4"/>
+  <rect x="56" y="684" width="248" height="22" rx="6" fill="#134E4A" fill-opacity="0.88" stroke="#2DD4BF" stroke-opacity="0.58" stroke-width="0.8"/>
+  <text x="66" y="699" class="sans layer-tag" fill="#99F6E4">L6 · 双账本持久化 · 调度 · 多端触达</text>
+  <text x="1142" y="699" text-anchor="end" class="mono" font-size="10.5" fill="#64748B">PERSISTENCE · SCHEDULER · CONSOLE · ALERTING</text>
+
+  <!-- L6 Card 1 -->
+  <rect x="56" y="714" width="261" height="74" rx="10" fill="url(#innerCard)" stroke="#2DD4BF" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="56" y="714" width="4" height="74" rx="2" fill="#2DD4BF"/>
+  <text x="72" y="736" class="sans card-title">极简持久化双账本</text>
+  <text x="72" y="755" class="mono card-sub" font-size="10.8">SQLite (timeout=10) + 原子 JSON</text>
+  <text x="72" y="772" class="sans card-sub2">live / sim / pending / watchlist 状态机</text>
+
+  <!-- L6 Card 2 -->
+  <rect x="331" y="714" width="261" height="74" rx="10" fill="url(#innerCard)" stroke="#2DD4BF" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="331" y="714" width="4" height="74" rx="2" fill="#14B8A6"/>
+  <text x="347" y="736" class="sans card-title">APScheduler 常驻守护</text>
+  <text x="347" y="755" class="sans card-sub">8 阶段定时任务 · XSHG 法定日历</text>
+  <text x="347" y="772" class="sans card-sub2">TaskTracker 执行状态持久化追踪</text>
+
+  <!-- L6 Card 3 -->
+  <rect x="606" y="714" width="261" height="74" rx="10" fill="url(#innerCard)" stroke="#2DD4BF" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="606" y="714" width="4" height="74" rx="2" fill="#0D9488"/>
+  <text x="622" y="736" class="sans card-title">7-Tab Web 控制台 (:8601)</text>
+  <text x="622" y="755" class="sans card-sub">Streamlit · PBKDF2 加盐鉴权</text>
+  <text x="622" y="772" class="sans card-sub2">5 次防爆破锁定 · 参数热配置与回执</text>
+
+  <!-- L6 Card 4 -->
+  <rect x="881" y="714" width="263" height="74" rx="10" fill="url(#innerCard)" stroke="#2DD4BF" stroke-opacity="0.35" stroke-width="1"/>
+  <rect x="881" y="714" width="4" height="74" rx="2" fill="#5EEAD4"/>
+  <text x="897" y="736" class="sans card-title">飞书实时推送中心</text>
+  <text x="897" y="755" class="sans card-sub">HMAC 加签 · 超大卡字节切片</text>
+  <text x="897" y="772" class="sans card-sub2">5m 心跳 · Grade-A &amp; 止损/狙击告警</text>
+
+  <!-- ==================== LUMINOUS CONNECTORS ==================== -->
+  <!-- L1 -> L2 -->
+  <line x1="416" y1="206" x2="416" y2="233" stroke="#38BDF8" stroke-width="2" marker-end="url(#arrCyan)"/>
+  <!-- L1 (Intel) -> L5 -->
+  <line x1="972" y1="206" x2="972" y2="233" stroke="#FB7185" stroke-width="2" marker-end="url(#arrRose)"/>
+  <!-- L2 -> L3 -->
+  <line x1="416" y1="348" x2="416" y2="375" stroke="#60A5FA" stroke-width="2" marker-end="url(#arrBlue)"/>
+  <!-- L3 -> L4 -->
+  <line x1="416" y1="494" x2="416" y2="519" stroke="#A78BFA" stroke-width="2" marker-end="url(#arrViolet)"/>
+  <!-- L5 -> L3 (Risk veto / override) -->
+  <line x1="828" y1="416" x2="795" y2="416" stroke="#FB7185" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrRose)"/>
+  <!-- Edge Guard -> L3 (Model push-back feedback loop) -->
+  <path d="M 828 584 L 810 584 L 810 462 L 795 462" fill="none" stroke="#34D399" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrEmerald)"/>
+  <!-- L4 -> L6 -->
+  <line x1="416" y1="644" x2="416" y2="671" stroke="#FBBF24" stroke-width="2" marker-end="url(#arrAmber)"/>
+  <!-- L5 -> L6 (Right outer gutter alert bus, zero crossing) -->
+  <path d="M 1160 365 L 1176 365 L 1176 742 L 1163 742" fill="none" stroke="#FB7185" stroke-width="1.8" stroke-opacity="0.85" marker-end="url(#arrRose)"/>
+
+  <!-- Small junction glow dots -->
+  <circle cx="416" cy="206" r="2.8" fill="#38BDF8"/>
+  <circle cx="972" cy="206" r="2.8" fill="#FB7185"/>
+  <circle cx="416" cy="348" r="2.8" fill="#60A5FA"/>
+  <circle cx="416" cy="494" r="2.8" fill="#A78BFA"/>
+  <circle cx="828" cy="416" r="2.5" fill="#FB7185"/>
+  <circle cx="828" cy="584" r="2.5" fill="#34D399"/>
+  <circle cx="416" cy="644" r="2.8" fill="#FBBF24"/>
+  <circle cx="1160" cy="365" r="2.5" fill="#FB7185"/>
+
+  <!-- Small inline arrow labels -->
+  <rect x="424" y="213" width="60" height="15" rx="4" fill="#070B14" fill-opacity="0.88"/>
+  <text x="454" y="224" text-anchor="middle" class="sans edge-lbl" fill="#7DD3FC">清洗行情</text>
+
+  <rect x="980" y="213" width="62" height="15" rx="4" fill="#070B14" fill-opacity="0.88"/>
+  <text x="1011" y="224" text-anchor="middle" class="sans edge-lbl" fill="#FDA4AF">公告排雷</text>
+
+  <rect x="424" y="355" width="76" height="15" rx="4" fill="#070B14" fill-opacity="0.88"/>
+  <text x="462" y="366" text-anchor="middle" class="sans edge-lbl" fill="#93C5FD">Shift(1) 因子</text>
+
+  <rect x="424" y="500" width="60" height="15" rx="4" fill="#070B14" fill-opacity="0.88"/>
+  <text x="454" y="511" text-anchor="middle" class="sans edge-lbl" fill="#C4B5FD">截面打分</text>
+
+  <rect x="424" y="651" width="76" height="15" rx="4" fill="#070B14" fill-opacity="0.88"/>
+  <text x="462" y="662" text-anchor="middle" class="sans edge-lbl" fill="#FDE68A">调仓指令流</text>
+
+  <!-- ==================== FOOTER ==================== -->
+  <text x="600" y="827" text-anchor="middle" class="mono" font-size="10.8" fill="#64748B" letter-spacing="0.4">
+    AIStock Quantitative Architecture  ·  Strict .shift(1) Causality  ·  LightGBM-Only Live Ranking  ·  50,000 RMB Micro-Structure
+  </text>
+</svg>

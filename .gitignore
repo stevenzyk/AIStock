@@ -1,0 +1,58 @@
+# Environment & Secrets
+.env
+*.env
+*.pem
+*.key
+docs/cloudEnvironment/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+.venv/
+venv/
+
+# Quant Storage & Portfolio books
+storage/portfolio/*.json*
+storage/*.json*
+storage/*.db
+storage/*.db-journal
+storage/*.txt
+storage/logs/*.log
+storage/models/*.txt
+storage/models/*.pkl
+storage/tmp_pytest/
+
+# Market raw cache & binary
+data/raw/
+data/qlib_bin/
+*.parquet
+*.tmp
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+vipdoc/
+docs/reference/
+
+# Runtime status, caches & locks
+storage/logs/*.json*
+storage/models/*.json
+data/*.json*
+*.lock
+
+# Local research binary docs (excluded from public repo)
+docs/research/
+
+# Open-source reference repositories (local study only, excluded from git)
+references/*
+!references/README.md

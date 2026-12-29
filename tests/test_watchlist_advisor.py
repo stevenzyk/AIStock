@@ -514,8 +514,26 @@ def test_intraday_heartbeat_card_includes_watchlist_and_sniper_cards():
 
 
 def test_daemon_intraday_heartbeat_wires_watchlist_and_persists_state(monkeypatch, tmp_path):
+    import datetime as _dt
+    import types
     from src.scheduler.daemon import QuantDaemon
     from src.scheduler.task_tracker import TaskExecutionTracker
+
+    # 冻结盘中时钟至 10:30:00，避免 14:30 后尾盘禁买截断导致墙钟漂移假失败
+    class _FixedDateTime(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _dt.datetime(2026, 12, 29, 10, 30, 0, tzinfo=tz)
+
+    monkeypatch.setattr(
+        "src.scheduler.daemon.datetime",
+        types.SimpleNamespace(
+            datetime=_FixedDateTime,
+            date=_dt.date,
+            timedelta=_dt.timedelta,
+            timezone=_dt.timezone,
+        ),
+    )
 
     settings = _patch_dirs(monkeypatch, tmp_path)
     monkeypatch.setattr(settings, "INTRADAY_HEARTBEAT_ENABLED", True)

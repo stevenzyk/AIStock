@@ -7,6 +7,37 @@ from src.notify.feishu import (
     notify_task_finished
 )
 from src.scheduler.daemon import QuantDaemon
+import src.execution.watchlist  # noqa: F401  # 避免下方 monkeypatch read_json_safe 污染首次导入绑定
+import src.risk.intelligence_audit  # noqa: F401
+
+
+def _create_isolated_daemon(monkeypatch, tmp_path):
+    """创建完全隔离到 tmp_path 的 QuantDaemon，避免污染本机 storage/ 或残留全局 Settings 单例状态。"""
+    daemon = QuantDaemon()
+    daemon.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
+    s = daemon.settings
+    portfolio_dir = tmp_path / "portfolio"
+    data_dir = tmp_path / "data"
+    models_dir = tmp_path / "models"
+    os.makedirs(portfolio_dir, exist_ok=True)
+    os.makedirs(data_dir, exist_ok=True)
+    os.makedirs(models_dir, exist_ok=True)
+
+    monkeypatch.setattr(s, "STORAGE_DIR", str(tmp_path))
+    monkeypatch.setattr(s, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(s, "MODELS_DIR", str(models_dir))
+    monkeypatch.setattr(s, "PORTFOLIO_DIR", str(portfolio_dir))
+    monkeypatch.setattr(s, "LIVE_PORTFOLIO_FILE", str(portfolio_dir / "live_portfolio.json"))
+    monkeypatch.setattr(s, "PENDING_ORDERS_FILE", str(portfolio_dir / "pending_orders.json"))
+    monkeypatch.setattr(s, "WATCHLIST_FILE", str(portfolio_dir / "watchlist.json"))
+    monkeypatch.setattr(s, "INTELLIGENCE_AUDIT_FILE", str(portfolio_dir / "intelligence_audit.json"))
+    monkeypatch.setattr(s, "EOD_EXIT_PLAN_FILE", str(portfolio_dir / "eod_exit_plan.json"))
+    monkeypatch.setattr(s, "MARKET_LIGHT_HISTORY_FILE", str(portfolio_dir / "market_light_history.json"))
+    monkeypatch.setattr(s, "MIDWEEK_FILLIN_PLAN_FILE", str(portfolio_dir / "midweek_fillin_plan.json"))
+    monkeypatch.setattr(s, "COOLDOWN_LOCKS_FILE", str(portfolio_dir / "cooldown_locks.json"))
+    monkeypatch.setattr(s, "DB_FILE", str(tmp_path / "portfolio.db"))
+    monkeypatch.setattr(s, "reload_from_env", lambda force=False: False)
+    return daemon
 
 
 def test_task_tracker_lifecycle(tmp_path):
@@ -68,11 +99,8 @@ def test_feishu_task_cards(monkeypatch):
 
 
 def test_daemon_execute_task_wrapper(monkeypatch, tmp_path):
-    status_file = tmp_path / "task_status.json"
-    tracker = TaskExecutionTracker(status_file=str(status_file))
-
-    daemon = QuantDaemon()
-    daemon.tracker = tracker
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
+    tracker = daemon.tracker
 
     # 1. 模拟成功执行
     def fake_success():
@@ -98,8 +126,7 @@ def test_daemon_execute_task_wrapper(monkeypatch, tmp_path):
 
 def test_job_weekly_decision_freezes_during_circuit_breaker(monkeypatch, tmp_path):
     """验证大盘系统性熔断状态下，周频调仓决策严禁建议买入标的"""
-    daemon = QuantDaemon()
-    daemon.settings.PENDING_ORDERS_FILE = str(tmp_path / "pending_orders.json")
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
     notify_calls = []
     sent_cards = []
     monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: notify_calls.append(kw))
@@ -142,8 +169,7 @@ def test_job_weekly_decision_freezes_during_circuit_breaker(monkeypatch, tmp_pat
 
 def test_job_weekly_decision_selects_admitted_picks_when_normal(monkeypatch, tmp_path):
     """验证大盘正常状态下，周频决策仅提取真正选入组合的标的，杜绝截面盲目切片"""
-    daemon = QuantDaemon()
-    daemon.settings.PENDING_ORDERS_FILE = str(tmp_path / "pending_orders.json")
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
     notify_calls = []
     sent_cards = []
     monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: notify_calls.append(kw))
@@ -191,15 +217,9 @@ def test_job_weekly_decision_selects_admitted_picks_when_normal(monkeypatch, tmp
 def test_job_intraday_monitor_periodic_heartbeat_and_alerts(monkeypatch, tmp_path):
     """验证盘中 60 秒轮询：持仓每 5 分钟心跳播报 + 空仓/休市静默 + 止损/追踪止盈 5 分钟去重路由"""
     import datetime as dt
-    status_file = tmp_path / "task_status.json"
-    tracker = TaskExecutionTracker(status_file=str(status_file))
-    daemon = QuantDaemon()
-    daemon.tracker = tracker
-    monkeypatch.setattr(daemon.settings, "PORTFOLIO_DIR", str(tmp_path / "portfolio"))
-    monkeypatch.setattr(daemon.settings, "COOLDOWN_LOCKS_FILE", str(tmp_path / "portfolio" / "cooldown_locks.json"))
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
     monkeypatch.setattr(daemon.settings, "INTRADAY_HEARTBEAT_ENABLED", True)
     monkeypatch.setattr(daemon.settings, "INTRADAY_HEARTBEAT_INTERVAL_MINUTES", 5)
-    monkeypatch.setattr(daemon.settings, "reload_from_env", lambda force=False: False)
     is_trading = [False]
     monkeypatch.setattr("src.utils.market_time.is_trading_time", lambda now=None: is_trading[0])
 
@@ -327,15 +347,9 @@ def test_m4_market_light_yellow_allocation_and_defensive_tighten(monkeypatch, tm
     """验证 M4: 黄灯 1 票分配 (约24,500元防免5) 与 红灯逆势强股 -4% 止损回写"""
     from src.storage.json_storage import atomic_write_json, read_json_safe
 
-    daemon = QuantDaemon()
-    daemon.settings.STORAGE_DIR = str(tmp_path)
-    daemon.settings.PORTFOLIO_DIR = str(tmp_path / "portfolio")
-    daemon.settings.PENDING_ORDERS_FILE = str(tmp_path / "portfolio" / "pending_orders.json")
-    daemon.settings.LIVE_PORTFOLIO_FILE = str(tmp_path / "portfolio" / "live_portfolio.json")
-    daemon.settings.DB_FILE = str(tmp_path / "portfolio.db")
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
     monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: None)
     monkeypatch.setattr("src.notify.feishu.send_feishu_card", lambda card, **kw: True)
-    monkeypatch.setattr(daemon.settings, "reload_from_env", lambda force=False: False)
     monkeypatch.setattr(
         "src.risk.intelligence_client.fetch_stock_intelligence_bundle",
         lambda stocks, timeout=4.0: {"status": "EMPTY", "items": [], "errors": []},
@@ -389,11 +403,8 @@ def test_intraday_monitor_degraded_stale_quote_alert_and_cooldown(monkeypatch, t
     import logging
     from src.scheduler.task_tracker import TaskExecutionTracker
 
-    daemon = QuantDaemon()
-    daemon.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
-    daemon.settings.DB_FILE = str(tmp_path / "portfolio.db")
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
     monkeypatch.setattr(daemon.settings, "INTRADAY_HEARTBEAT_ENABLED", False)
-    monkeypatch.setattr(daemon.settings, "reload_from_env", lambda force=False: False)
     monkeypatch.setattr("src.utils.market_time.is_trading_time", lambda now=None: True)
 
     sent_calls = []
@@ -466,13 +477,7 @@ def test_next_day_auction_clears_defensive_plan(monkeypatch, tmp_path):
     from src.storage.json_storage import atomic_write_json, read_json_safe
     from src.scheduler.task_tracker import TaskExecutionTracker
 
-    daemon = QuantDaemon()
-    daemon.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
-    daemon.settings.STORAGE_DIR = str(tmp_path)
-    daemon.settings.PORTFOLIO_DIR = str(tmp_path / "portfolio")
-    daemon.settings.LIVE_PORTFOLIO_FILE = str(tmp_path / "portfolio" / "live_portfolio.json")
-    daemon.settings.DB_FILE = str(tmp_path / "portfolio.db")
-    monkeypatch.setattr(daemon.settings, "reload_from_env", lambda force=False: False)
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
     monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: None)
 
     atomic_write_json(daemon.settings.LIVE_PORTFOLIO_FILE, {"cash": 25000.0, "positions": {}})
@@ -508,10 +513,8 @@ def test_execute_task_claim_slot_idempotency_and_start_kwargs(monkeypatch, tmp_p
     """验证 execute_task claim_slot=True 幂等锁与默认 claim_slot=False 向后兼容"""
     from src.scheduler.task_tracker import TaskExecutionTracker
 
-    daemon = QuantDaemon()
-    daemon.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
-    daemon.settings.DB_FILE = str(tmp_path / "claims.db")
-    monkeypatch.setattr(daemon.settings, "reload_from_env", lambda force=False: False)
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
+    monkeypatch.setattr(daemon.settings, "DB_FILE", str(tmp_path / "claims.db"))
     monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: None)
 
     calls = [0]
@@ -539,6 +542,8 @@ def test_execute_task_claim_slot_idempotency_and_start_kwargs(monkeypatch, tmp_p
     daemon.start()
     for jid in ("tdx_sync_quotes", "sync_data", "circuit_breaker_check", "weekend_retrain", "weekly_decision", "weekly_rebalance", "next_day_auction"):
         assert added_jobs[jid]["kwargs"]["claim_slot"] is True
+    assert added_jobs["circuit_breaker_check"]["hour"] == 18
+    assert added_jobs["circuit_breaker_check"]["minute"] == 2
     assert "kwargs" not in added_jobs["intraday_monitor"]
 
 
@@ -548,15 +553,7 @@ def test_circuit_breaker_check_loads_ma_from_kline_panel(monkeypatch, tmp_path):
     from src.storage.json_storage import atomic_write_json, read_json_safe
     from src.scheduler.task_tracker import TaskExecutionTracker
 
-    daemon = QuantDaemon()
-    daemon.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
-    daemon.settings.STORAGE_DIR = str(tmp_path)
-    daemon.settings.DATA_DIR = str(tmp_path / "data")
-    daemon.settings.PORTFOLIO_DIR = str(tmp_path / "portfolio")
-    daemon.settings.LIVE_PORTFOLIO_FILE = str(tmp_path / "portfolio" / "live_portfolio.json")
-    daemon.settings.DB_FILE = str(tmp_path / "portfolio.db")
-    os.makedirs(daemon.settings.DATA_DIR, exist_ok=True)
-    monkeypatch.setattr(daemon.settings, "reload_from_env", lambda force=False: False)
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
     monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: None)
 
     # 构造 25 天连续下跌的 kline_panel.parquet：前 20 天均价 > 20，最新收盘跌破至 17.0
@@ -596,15 +593,8 @@ def test_weekly_decision_chip_flow_sell_fees_and_rebalance_warning(monkeypatch, 
     from src.storage.json_storage import atomic_write_json, read_json_safe
     from src.scheduler.task_tracker import TaskExecutionTracker
 
-    daemon = QuantDaemon()
-    daemon.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
-    daemon.settings.STORAGE_DIR = str(tmp_path)
-    daemon.settings.PORTFOLIO_DIR = str(tmp_path / "portfolio")
-    daemon.settings.PENDING_ORDERS_FILE = str(tmp_path / "portfolio" / "pending_orders.json")
-    daemon.settings.LIVE_PORTFOLIO_FILE = str(tmp_path / "portfolio" / "live_portfolio.json")
-    daemon.settings.DB_FILE = str(tmp_path / "portfolio.db")
-    daemon.settings.ENABLE_TOP20_CHIP_FLOW = True
-    monkeypatch.setattr(daemon.settings, "reload_from_env", lambda force=False: False)
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
+    monkeypatch.setattr(daemon.settings, "ENABLE_TOP20_CHIP_FLOW", True)
     monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: None)
 
     atomic_write_json(str(tmp_path / "index_status.json"), {
@@ -679,14 +669,7 @@ def test_auction_open_calibration_skips_gap_down_and_substitutes(monkeypatch, tm
     from src.storage.json_storage import atomic_write_json, read_json_safe
     from src.scheduler.task_tracker import TaskExecutionTracker
 
-    daemon = QuantDaemon()
-    daemon.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
-    daemon.settings.STORAGE_DIR = str(tmp_path)
-    daemon.settings.PORTFOLIO_DIR = str(tmp_path / "portfolio")
-    daemon.settings.PENDING_ORDERS_FILE = str(tmp_path / "portfolio" / "pending_orders.json")
-    daemon.settings.LIVE_PORTFOLIO_FILE = str(tmp_path / "portfolio" / "live_portfolio.json")
-    daemon.settings.DB_FILE = str(tmp_path / "portfolio.db")
-    monkeypatch.setattr(daemon.settings, "reload_from_env", lambda force=False: False)
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
     monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: None)
 
     atomic_write_json(str(tmp_path / "index_status.json"), {
@@ -776,13 +759,7 @@ def test_weekend_retrain_low_ram_and_switch_guard(monkeypatch, tmp_path, caplog)
     # 本机真实内存检测应返回正数
     assert get_system_total_ram_mb() > 0.0
 
-    daemon = QuantDaemon()
-    daemon.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
-    monkeypatch.setattr(daemon.settings, "DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setattr(daemon.settings, "MODELS_DIR", str(tmp_path / "models"))
-    monkeypatch.setattr(daemon.settings, "PORTFOLIO_DIR", str(tmp_path / "portfolio"))
-    monkeypatch.setattr(daemon.settings, "LIVE_PORTFOLIO_FILE", str(tmp_path / "portfolio" / "live_portfolio.json"))
-    monkeypatch.setattr(daemon.settings, "reload_from_env", lambda force=False: False)
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
     monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: None)
     monkeypatch.setattr("src.notify.feishu.send_feishu_card", lambda card, **kw: True)
 
@@ -796,7 +773,7 @@ def test_weekend_retrain_low_ram_and_switch_guard(monkeypatch, tmp_path, caplog)
 
     # 1. 模拟 893 MB 云主机：应跳过 train_pipeline()
     monkeypatch.setattr("src.scheduler.daemon.get_system_total_ram_mb", lambda: 893.0)
-    daemon.settings.WEEKEND_RETRAIN_ENABLED = True
+    monkeypatch.setattr(daemon.settings, "WEEKEND_RETRAIN_ENABLED", True)
     with caplog.at_level(logging.WARNING):
         summary1, metrics1 = daemon.job_weekend_retrain()
     assert train_calls[0] == 0
@@ -805,17 +782,197 @@ def test_weekend_retrain_low_ram_and_switch_guard(monkeypatch, tmp_path, caplog)
 
     # 2. 大内存 4096 MB 但 WEEKEND_RETRAIN_ENABLED=False：同样跳过
     monkeypatch.setattr("src.scheduler.daemon.get_system_total_ram_mb", lambda: 4096.0)
-    daemon.settings.WEEKEND_RETRAIN_ENABLED = False
+    monkeypatch.setattr(daemon.settings, "WEEKEND_RETRAIN_ENABLED", False)
     summary2, metrics2 = daemon.job_weekend_retrain()
     assert train_calls[0] == 0
     assert metrics2["重训状态"] == "已跳过 (开关关闭)"
 
     # 3. 大内存 4096 MB 且 WEEKEND_RETRAIN_ENABLED=True：正常调用 train_pipeline()
-    daemon.settings.WEEKEND_RETRAIN_ENABLED = True
+    monkeypatch.setattr(daemon.settings, "WEEKEND_RETRAIN_ENABLED", True)
     summary3, metrics3 = daemon.job_weekend_retrain()
     assert train_calls[0] == 1
     assert metrics3["重训状态"] == "已完成"
     assert metrics3["样本外 RankIC"] == 0.06
+
+
+def test_circuit_breaker_eod_push_failure_does_not_skip_audit_and_watchlist(monkeypatch, tmp_path):
+    """验证 18:02 盘后体检或观察池机会飞书推送报错 (如 11232 限流) 时，不中断舆情审计落盘与观察池评级刷新"""
+    import datetime
+    from src.execution.watchlist import load_watchlist, upsert_watchlist_item
+    from src.risk.intelligence_audit import load_intelligence_audit
+    from src.scheduler.task_tracker import TaskExecutionTracker
+    from src.storage.json_storage import atomic_write_json
+
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
+    settings = daemon.settings
+    monkeypatch.setattr(settings, "WATCHLIST_ALERT_ENABLED", True)
+
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    atomic_write_json(settings.LIVE_PORTFOLIO_FILE, {
+        "cash": 30000.0,
+        "positions": {
+            "600685": {"name": "中船防务", "cost_price": 23.0, "current_price": 23.5, "total_shares": 400, "available_shares": 400}
+        },
+    })
+    upsert_watchlist_item("300450", name="先导智能", industry="电力设备", watch_price=20.0, current_price=20.5, settings=settings)
+
+    fake_cb = {
+        "date": today_str,
+        "status": "NORMAL",
+        "max_position_limit": 1.0,
+        "freeze_buying": False,
+        "description": "正常多头",
+        "market_light": {"light": "GREEN", "score": 72.0, "target_positions": 2, "max_position_limit": 1.0, "freeze_buying": False},
+    }
+    fake_ev = {
+        "status": "AVAILABLE",
+        "sources_used": ["cninfo.com.cn"],
+        "errors": [],
+        "market_flashes": [],
+        "items": [
+            {"code": "600685", "title": "中船防务常规公告", "publish_time": now_ts, "source": "cninfo.com.cn", "url": "http://www.cninfo.com.cn/600685"},
+            {"code": "300450", "title": "先导智能常规公告", "publish_time": now_ts, "source": "cninfo.com.cn", "url": "http://www.cninfo.com.cn/300450"},
+        ],
+    }
+
+    push_calls = []
+
+    def _always_rate_limited(card, **kw):
+        push_calls.append(kw.get("event_key"))
+        raise RuntimeError("Feishu API Rejected: frequency limited")
+
+    monkeypatch.setattr("src.risk.circuit_breaker.update_circuit_breaker_status", lambda: fake_cb)
+    monkeypatch.setattr("src.risk.intelligence_client.fetch_stock_intelligence_bundle", lambda targets, timeout=4.0: fake_ev)
+    monkeypatch.setattr("src.execution.watchlist.refresh_watchlist_prices", lambda settings=None, timeout=4.0: {"updated": 1, "failed": 0, "errors": []})
+    monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: None)
+    monkeypatch.setattr("src.notify.feishu.send_feishu_card", _always_rate_limited)
+    monkeypatch.setattr(
+        "src.risk.watchlist_advisor.evaluate_watchlist_ratings",
+        lambda **kw: {
+            "ratings": {"300450": {"grade": "A", "midterm_score": 82.0, "advice": "关注低吸"}},
+            "promoted_to_a": [{"code": "300450", "name": "先导智能", "grade": "A", "midterm_score": 82.0}],
+        },
+    )
+
+    daemon.job_circuit_breaker_check(only_trading_day=False, claim_slot=False)
+
+    assert f"eod_holding_health_{today_str}" in push_calls
+    assert f"watchlist_grade_a_{today_str}_300450" in push_calls
+
+    audit = load_intelligence_audit(settings)
+    assert len(audit["runs"]) == 1
+
+    wl = load_watchlist(settings)
+    assert wl["items"]["300450"]["grade"] == "A"
+    assert wl["items"]["300450"]["midterm_score"] == 82.0
+    assert wl["items"]["300450"].get("last_alerted_date") in ("", None)
+
+
+def test_outcome_eval_wired_into_rebalance_freeze_and_eod(monkeypatch, tmp_path):
+    """验证红灯影子信号、09:26 校准 BUY 信号自动落库，以及 18:02 盘后自动流式回填 signal_outcomes"""
+    import datetime
+    import sqlite3
+    import pandas as pd
+    from src.storage.json_storage import atomic_write_json
+
+    daemon = _create_isolated_daemon(monkeypatch, tmp_path)
+    settings = daemon.settings
+    monkeypatch.setattr("src.scheduler.daemon.notify_task_finished", lambda **kw: None)
+    monkeypatch.setattr("src.notify.feishu.send_feishu_card", lambda card, **kw: True)
+    monkeypatch.setattr("src.scheduler.daemon._fetch_auction_open_quotes", lambda codes, timeout=5.0: {})
+
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    # 构造从 today_str 起连续 6 个交易日的行情面板
+    dates = pd.bdate_range(today_str, periods=6).strftime("%Y-%m-%d").tolist()
+    kline_rows = []
+    for i, d_str in enumerate(dates):
+        px = round(10.0 + i * 0.5, 2)
+        kline_rows.append({"date": d_str, "code": "000612", "open": px, "high": px + 0.2, "low": px - 0.3, "close": px + 0.1})
+        kline_rows.append({"date": d_str, "code": "300302", "open": 20.0, "high": 20.5, "low": 19.2, "close": 20.2})
+    pd.DataFrame(kline_rows).to_parquet(os.path.join(settings.DATA_DIR, "kline_panel.parquet"), index=False)
+
+    # 1. 红灯禁买期：weekly_decision 自动记录 FREEZE_SHADOW 影子候选
+    atomic_write_json(os.path.join(settings.STORAGE_DIR, "index_status.json"), {
+        "status": "FULL_MELT",
+        "freeze_buying": True,
+        "market_light": {"light": "RED", "target_positions": 0, "max_position_limit": 0.0, "freeze_buying": True},
+    })
+    monkeypatch.setattr(
+        "src.strategy.prediction_service.run_cross_sectional_prediction",
+        lambda **kw: [
+            {"rank": 1, "code": "000612", "name": "焦作万方", "status": "✅ 选入组合 (Top-1)", "price": 10.0, "industry": "有色金属", "score": 0.09},
+            {"rank": 2, "code": "300302", "name": "同有科技", "status": "✅ 跨行业选入 (Top-2)", "price": 20.0, "industry": "计算机", "score": 0.08},
+        ],
+    )
+    daemon.job_weekly_decision()
+
+    conn = sqlite3.connect(settings.DB_FILE)
+    shadow_rows = conn.execute("SELECT code, action, ret_t10 FROM signal_outcomes WHERE action='FREEZE_SHADOW' ORDER BY code").fetchall()
+    conn.close()
+    assert len(shadow_rows) == 2
+    assert {r[0] for r in shadow_rows} == {"000612", "300302"}
+    assert all(r[2] is None for r in shadow_rows)
+
+    # 2. 正常开盘期：weekly_rebalance 将校准后的 BUY 订单登记为 BUY
+    atomic_write_json(os.path.join(settings.STORAGE_DIR, "index_status.json"), {
+        "status": "BULL_SAFE",
+        "freeze_buying": False,
+        "market_light": {"light": "GREEN", "target_positions": 2, "max_position_limit": 1.0, "freeze_buying": False},
+    })
+    atomic_write_json(settings.PENDING_ORDERS_FILE, {
+        "date": today_str,
+        "mode": "WEEKLY",
+        "market_light": "GREEN",
+        "target_positions": 2,
+        "candidate_pool": [{"code": "000612", "name": "焦作万方", "price": 10.0, "score": 0.09}],
+        "orders": [{
+            "order_id": f"ORD_{today_str}_000612_BUY",
+            "date": today_str,
+            "code": "000612",
+            "name": "焦作万方",
+            "industry": "有色金属",
+            "action": "BUY",
+            "target_shares": 2400,
+            "order_price": 10.05,
+            "stop_loss_price": 9.25,
+            "status": "PENDING",
+        }],
+    })
+    daemon.job_weekly_rebalance()
+
+    conn = sqlite3.connect(settings.DB_FILE)
+    buy_rows = conn.execute("SELECT code, action, score, entry_price FROM signal_outcomes WHERE action='BUY'").fetchall()
+    conn.close()
+    assert buy_rows == [("000612", "BUY", 0.09, 10.05)]
+
+    # 3. 18:02 盘后核算：自动流式回填 entry_price / ret_t1 / ret_t5 / mae_t5
+    monkeypatch.setattr(
+        "src.risk.circuit_breaker.update_circuit_breaker_status",
+        lambda: {
+            "date": dates[-1],
+            "status": "NORMAL",
+            "freeze_buying": False,
+            "max_position_limit": 1.0,
+            "market_light": {"light": "GREEN", "score": 70.0},
+        },
+    )
+    _, metrics = daemon.job_circuit_breaker_check()
+    assert "更新 3 条" in metrics["信号归因回填"]
+
+    conn = sqlite3.connect(settings.DB_FILE)
+    filled = conn.execute(
+        "SELECT entry_price, ret_t1, ret_t5, mae_t5 FROM signal_outcomes WHERE code='000612' AND action='BUY'"
+    ).fetchone()
+    conn.close()
+    if dates[0] == today_str:
+        assert filled[0] == 10.0
+        assert filled[1] == round((10.1 - 10.0) / 10.0, 4)
+        assert filled[2] == round((12.1 - 10.0) / 10.0, 4)
+        assert filled[3] == round((9.7 - 10.0) / 10.0, 4)
+    else:
+        assert filled is not None
+
 
 
 

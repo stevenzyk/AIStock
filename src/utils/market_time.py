@@ -29,6 +29,8 @@ _FALLBACK_CN_HOLIDAYS = {
     "2026-06-19",
     "2026-09-25",
     "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+    # 2027 元旦兜底（确保 2026-12-31 恒被识别为年末最后交易日）
+    "2027-01-01",
 }
 
 _XSHG_CALENDAR = None
@@ -187,6 +189,22 @@ def is_first_trading_day_of_week(d: Optional[datetime.date | datetime.datetime] 
             return False
         cursor += datetime.timedelta(days=1)
     return True
+
+
+def is_last_trading_day_of_month(d: Optional[datetime.date | datetime.datetime] = None) -> bool:
+    """判断指定日期是否为其所在自然月最后一个 A 股交易日。"""
+    target_date = _to_date(d)
+    if not is_trading_day(target_date):
+        return False
+    return get_next_trading_day(target_date).month != target_date.month
+
+
+def is_last_trading_day_of_year(d: Optional[datetime.date | datetime.datetime] = None) -> bool:
+    """判断指定日期是否为其所在自然年最后一个 A 股交易日。"""
+    target_date = _to_date(d)
+    if not is_trading_day(target_date):
+        return False
+    return get_next_trading_day(target_date).year != target_date.year
 
 
 def get_effective_daily_bar_date(dt: Optional[datetime.datetime] = None) -> datetime.date:

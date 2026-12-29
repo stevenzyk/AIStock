@@ -22,7 +22,7 @@
    - **实盘选股唯 LightGBM**：可选离线 LLM 网关（`src/services/llm_gateway.py`）仅用于只读公告排雷与因子研究，绝不直接打分或驱动下单。
 
 4. **立体化风控与执行闭环**
-   - **三大指数 `MarketLight` 状态机**：每日 18:00 核算 20MA 状态（冻结买入、共振破位强平、逆势强股缩紧止损至 `-4%`）。
+   - **三大指数 `MarketLight` 状态机**：每日 18:02 错峰核算 20MA 状态（避开整点网关洪峰，同步沉淀实盘 `daily_nav` 净值与 `signal_outcomes` 归因；冻结买入、共振破位强平、逆势强股缩紧止损至 `-4%`）。
    - **T+1 两路 `-8%` 止损分流**：历史底仓盘中 60s 轮询即刻市价清仓；当日新仓（T+1 锁定）于次日 `09:15` 集合竞价强平；结合保本止损单调锁定与盘中快照滞后 `> 180s` 暂停触发保护。
    - **执行优化与舆情排雷**：保留 Top-8 / 跌出 Top-15 动态缓冲带降换手、周一 `09:26` 集合竞价跳空校准（`<= -3%` 或 `>= +5%` 拦截替补）、周中补位机制、Sniper 四维狙击点位，以及东财 7x24 / 巨潮 24h 负向排雷与可溯源公告证据链。
 
@@ -33,7 +33,7 @@
 
 6. **全功能 7-Tab Web 控制台 + 飞书实时推送**
    - 8601 端口 Streamlit 控制台内置 PBKDF2-HMAC-SHA256 加盐认证、防爆破 5 次锁定 15 分钟与生产级 XSRF/CORS 加固。
-   - 飞书机器人支持 HMAC-SHA256 加签、超大卡片字节切片、免打扰窗口（关键风控绝不静音）、`event_key` 幂等降噪、5 分钟持仓与自选股心跳播报、Grade-A 机会与狙击触发/失效告警。
+   - 飞书机器人支持 HMAC-SHA256 加签、超大卡片字节切片、免打扰窗口（关键风控绝不静音）、`event_key` 幂等降噪、瞬时限流退避重试（HTTP `429` / `11232` / `11233` / `19006`）与 `1.2s` 发送节流、5 分钟持仓与自选股心跳播报、Grade-A 机会与狙击触发/失效告警，以及**每日收市日报 / 每周复盘周报 / 月末月报 / 年末年报**四级定期简报。
 
 ---
 
@@ -57,24 +57,26 @@
 | <code>Tab&nbsp;4</code> | 📰&nbsp;舆情风控 | 东财 7x24 / 巨潮 24h 公告排雷结果、自选股 A-D 评级与风控研判证据链溯源 |
 | <code>Tab&nbsp;5</code> | 📝&nbsp;调仓回执 | 待办调仓清单、成交回执录入（整手校验与税费试算）、原子覆盖实盘账本与应急现金校准 |
 | <code>Tab&nbsp;6</code> | 🛡️&nbsp;数据对账 | 行情与 PIT 财务同步状态、双源对账明细、熔断器健康面板及低内存安全重训提示 |
-| <code>Tab&nbsp;7</code> | 📋&nbsp;调度日志 | 8 阶段定时任务执行状态追踪与运行日志实时查看 |
+| <code>Tab&nbsp;7</code> | 📋&nbsp;调度日志 | 10 阶段定时任务执行状态追踪与运行日志实时查看 |
 
 ---
 
-## 8 阶段 APScheduler 定时任务 (`src/scheduler/daemon.py`)
+## 10 阶段 APScheduler 定时任务 (`src/scheduler/daemon.py`)
 
 所有交易日任务自动对接中国 A 股法定交易日历（`exchange-calendars` `XSHG`）：
 
 | 任务&nbsp;ID | 调度时间 | 频率 | 职责说明 |
 | :--- | :--- | :--- | :--- |
 | `weekend_retrain` | 周日&nbsp;<code>20:00</code> | 每周 | 校验可用内存（`< 2500 MB` 自动拦截），执行周末模型增量重训 |
+| `weekly_report` | 周日&nbsp;<code>20:05</code> | 每周 | 聚合净值/回撤、成交磨损、灯态分布、信号 `T+5`/`T+10` 归因与模型哨兵结论并推送飞书周报 |
 | `weekly_decision` | 工作日&nbsp;<code>09:12</code> | 交易日 | 截面打分、10 重门禁过滤、行业互斥与缓冲带计算，生成调仓建议 |
 | `next_day_auction` | 工作日&nbsp;<code>09:15</code> | 交易日 | T 日新仓隔夜破位集合竞价强平指令推送 |
 | `weekly_rebalance` | 工作日&nbsp;<code>09:26</code> | 交易日 | 基于实时开盘快照执行跳空幅度校准（`<= -3%` 或 `>= +5%` 拦截替补）并推送飞书卡片 |
 | `intraday_monitor` | 盘中每&nbsp;<code>60s</code> | 实时轮询 | 持仓 `-8%` 硬止损守护、快照滞后检测、5 分钟心跳及自选股狙击触发/失效告警 |
 | `tdx_sync_quotes` | 工作日&nbsp;<code>15:05</code> | 交易日 | 盘后通达信日线收盘行情快速落盘 |
 | `sync_data` | 工作日&nbsp;<code>17:30</code> | 交易日 | 多源收盘数据同步、AkShare vs TDX 双源交叉对账（容差 `0.2%`）与财务更新 |
-| `circuit_breaker_check` | 工作日&nbsp;<code>18:00</code> | 交易日 | 三大指数 20MA `MarketLight` 核算、在手持仓体检与公告排雷证据落盘 |
+| `circuit_breaker_check` | 工作日&nbsp;<code>18:02</code> | 交易日 | 三大指数 20MA `MarketLight` 核算、实盘 `daily_nav` 净值沉淀、`signal_outcomes` 流式回填、持仓体检与公告排雷证据落盘、每日收市日报推送 |
+| `periodic_close_reports` | 月末/年末最后交易日&nbsp;<code>18:08</code> | 每月/每年 | 最后交易日收盘后自动推送月度总结与年度投资风控总评（含按月收益拆解） |
 
 ---
 
@@ -94,7 +96,7 @@ AIStock/
 │   ├── sync_data.py                   # 盘后数据同步与双源对账
 │   ├── train_model.py                 # LightGBM Huber Walk-Forward 训练入口
 │   ├── sync_and_retrain_local.py      # 本机高内存拉数→重训→质检→回传闭环
-│   ├── run_scheduler.py               # 8 阶段 APScheduler 守护进程入口
+│   ├── run_scheduler.py               # 10 阶段 APScheduler 守护进程入口
 │   ├── web_trade_confirm.py           # 8601 Web 控制台启动脚本
 │   ├── run_paper_trading.py           # 5 万元模拟盘沙盒撮合
 │   ├── trade_confirm.py               # CLI 成交回执确认
@@ -109,8 +111,8 @@ AIStock/
 │   ├── models/                        # QuantLGBModel (Huber) / 模型守护
 │   ├── strategy/                      # 选股准入 / 行业互斥 / 缓冲带 / 资金仓位 / Sniper 点位
 │   ├── risk/                          # MarketLight / 止损监控 / 持仓体检 / 舆情审计 / 自选股评级
-│   ├── execution/                     # 模拟盘 / 回执解析 / Walk-Forward 回测 / 自选股
-│   ├── notify/                        # 飞书卡片模板、HMAC 加签、切片与降噪
+│   ├── execution/                     # 模拟盘 / 回执解析 / Walk-Forward 回测 / 自选股 / 信号归因流式回填 (outcome_eval)
+│   ├── notify/                        # 飞书卡片模板、HMAC 加签、切片与降噪 / 退避重试与节流 / 日周月年定期简报 (periodic_reports)
 │   ├── scheduler/                     # APScheduler 守护进程与任务追踪
 │   ├── services/                      # 可选离线 LLM 只读排雷网关
 │   ├── storage/                       # SQLite (timeout=10) 与原子 JSON 读写
@@ -158,7 +160,7 @@ python scripts/web_trade_confirm.py
 # 或直接调用 Streamlit：
 # streamlit run src/web/app.py --server.port 8601 --server.address 0.0.0.0
 
-# 2. 启动 8 阶段后台自动化守护进程
+# 2. 启动 10 阶段后台自动化守护进程
 python scripts/run_scheduler.py
 
 # 3. 盘后数据同步与双源对账 / 模拟盘沙盒

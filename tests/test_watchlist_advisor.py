@@ -278,7 +278,9 @@ def test_daemon_eod_rates_watchlist_and_sends_grade_a_card_without_polluting_exi
 
     sent_cards = []
     from src.scheduler.daemon import QuantDaemon
+    from src.scheduler.task_tracker import TaskExecutionTracker
     d = QuantDaemon()
+    d.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
     d.settings = settings
 
     with (

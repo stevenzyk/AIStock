@@ -7,8 +7,10 @@ import hashlib
 import hmac
 import json
 import logging
+import random
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -18,6 +20,11 @@ from src.storage.db import init_db, run_write_tx
 logger = logging.getLogger(__name__)
 
 FEISHU_MAX_CARD_BYTES = 18000
+FEISHU_RETRYABLE_CODES = frozenset({11232, 11233, 19006})
+FEISHU_RETRY_BACKOFFS: Tuple[float, ...] = (2.0, 5.0, 10.0)
+FEISHU_MIN_SEND_INTERVAL_SEC: float = 1.2
+_SEND_PACE_LOCK = threading.Lock()
+_LAST_SEND_MONOTONIC: float = 0.0
 
 
 def _build_feishu_sign(timestamp: str, secret: str) -> str:
@@ -485,8 +492,12 @@ def build_eod_holding_health_card(
     *,
     indices: Optional[Dict[str, Any]] = None,
     market_light_detail: Optional[Dict[str, Any]] = None,
+    account_summary: Optional[Dict[str, Any]] = None,
+    watchlist_items: Optional[Dict[str, Any]] = None,
+    outcome_summary: str = "",
+    fillin_summary: str = "",
 ) -> Dict[str, Any]:
-    """每日 18:00 持仓盘后健康体检卡片（Alert-First 红/橙/绿分级，周二~周五零盲区）。"""
+    """每日 18:00 持仓盘后健康体检与每日收市日报卡片（Alert-First 红/橙/绿分级，支持空仓日报与观察池一览）。"""
     settings = get_settings()
     keyword = getattr(settings, "FEISHU_KEYWORD", "AIStock")
 
@@ -507,8 +518,23 @@ def build_eod_holding_health_card(
     bench_text = _format_market_light_label(market_light, None)
     lines = [
         f"**体检日期**: {date_str} | **大盘灯态**: {bench_text}",
-        f"**全仓诊断**: 共 {len(items)} 只持仓（🔴 高危 {len(high_items)} 只 | 🟡 观察 {len(watch_items)} 只 | 🟢 健康 {len(healthy_items)} 只）",
     ]
+    if isinstance(account_summary, dict) and account_summary:
+        tot_a = float(account_summary.get("total_asset", 0.0) or 0.0)
+        cash_a = float(account_summary.get("cash", 0.0) or 0.0)
+        pos_pct = float(account_summary.get("position_ratio_pct", 0.0) or 0.0)
+        if account_summary.get("prev_asset") is not None:
+            day_pnl = float(account_summary.get("day_pnl", 0.0) or 0.0)
+            day_ret = float(account_summary.get("day_return_pct", 0.0) or 0.0)
+            pnl_txt = f"{day_pnl:+.2f}元 ({day_ret:+.2f}%)"
+        else:
+            pnl_txt = "首日建账基准"
+        lines.append(
+            f"**账户快照**: 总资产 ¥{tot_a:,.2f} | 当日盈亏 {pnl_txt} | 仓位 {pos_pct:.1f}% | 现金 ¥{cash_a:,.2f}"
+        )
+    lines.append(
+        f"**全仓诊断**: 共 {len(items)} 只持仓（🔴 高危 {len(high_items)} 只 | 🟡 观察 {len(watch_items)} 只 | 🟢 健康 {len(healthy_items)} 只）"
+    )
     idx_lines = _format_three_indices_lines(indices, market_light_detail)
     if idx_lines:
         lines.append("\n**【三大核心指数 20MA 状态】**")
@@ -519,6 +545,8 @@ def build_eod_holding_health_card(
         )
     lines.append("")
 
+    if not items:
+        lines.append("• 当前空仓防守（100% 现金），无在手持仓风险。")
     ordered = high_items + watch_items + healthy_items
     for it in ordered:
         lvl = it.get("level", "HEALTHY")
@@ -552,8 +580,183 @@ def build_eod_holding_health_card(
             f"  **建议**: {advice}"
         )
 
+    if isinstance(watchlist_items, dict) and watchlist_items:
+        wl_sorted = sorted(
+            (v for v in watchlist_items.values() if isinstance(v, dict)),
+            key=lambda x: float(x.get("midterm_score", 0.0) or 0.0),
+            reverse=True,
+        )[:10]
+        if wl_sorted:
+            lines.append(f"\n**【自选观察池评级一览 ({len(watchlist_items)} 只)】**")
+            for w in wl_sorted:
+                wc = str(w.get("code", ""))
+                wn = str(w.get("name", wc))
+                wg = str(w.get("grade") or "-")
+                w_icon = "🟢" if wg == "A" else ("🔵" if wg == "B" else ("🟡" if wg == "C" else "🔴"))
+                ws = float(w.get("midterm_score", 0.0) or 0.0)
+                w_buy = float(w.get("ideal_buy", 0.0) or 0.0)
+                buy_txt = f" | 狙击 ¥{w_buy:.2f}" if w_buy > 0 else ""
+                lines.append(f"• {w_icon} {wg}级 `{wc}` {wn} | {ws:.0f}分{buy_txt}")
+
+    footer_parts: List[str] = []
+    if fillin_summary and str(fillin_summary).strip():
+        footer_parts.append(f"**周中补位**: {str(fillin_summary).strip()}")
+    if outcome_summary and str(outcome_summary).strip():
+        footer_parts.append(f"**信号归因**: {str(outcome_summary).strip()}")
+    if footer_parts:
+        lines.append("\n" + " | ".join(footer_parts))
+
     if evidence_warning and str(evidence_warning).strip():
         lines.append(f"\n⚠️ **【数据受限提示】**: {str(evidence_warning).strip()}")
+
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"tag": "plain_text", "content": title},
+                "template": template,
+            },
+            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}],
+        },
+    }
+
+
+def _format_signal_stats_line(label: str, stats: Dict[str, Any]) -> str:
+    cnt = int(stats.get("count", 0) or 0)
+    if cnt <= 0:
+        return f"• **{label}**: 本期暂无新登记信号"
+    t5_cnt = int(stats.get("t5_count", 0) or 0)
+    t10_cnt = int(stats.get("t10_count", 0) or 0)
+    parts = [f"共 {cnt} 条"]
+    if t5_cnt > 0:
+        wr = stats.get("win_rate_t5")
+        ar = stats.get("avg_ret_t5")
+        mae = stats.get("avg_mae_t5")
+        parts.append(f"T+5({t5_cnt}条): 胜率 {float(wr):.1f}% / 均收益 {float(ar):+.2f}% / 均MAE {float(mae):+.2f}%")
+    else:
+        parts.append("T+5 待到期")
+    if t10_cnt > 0:
+        parts.append(f"T+10({t10_cnt}条): 均收益 {float(stats.get('avg_ret_t10', 0.0)):+.2f}%")
+    return f"• **{label}**: " + " | ".join(parts)
+
+
+def build_periodic_digest_card(report: Dict[str, Any]) -> Dict[str, Any]:
+    """构建 WEEKLY / MONTHLY / ANNUAL 定期复盘与账户总评飞书卡片（无历史净值时如实标注起始日，绝不造数）。"""
+    settings = get_settings()
+    keyword = getattr(settings, "FEISHU_KEYWORD", "AIStock")
+    period = str(report.get("period", "WEEKLY")).upper()
+    label = str(report.get("period_label", ""))
+    start_d = str(report.get("start_date", ""))
+    end_d = str(report.get("end_date", ""))
+
+    if period == "ANNUAL":
+        title = f"【{keyword} | 🏆年度投资与风控总评 ({label})】"
+        default_tpl = "purple"
+    elif period == "MONTHLY":
+        title = f"【{keyword} | 🗓️月度账户与策略总结 ({label})】"
+        default_tpl = "turquoise"
+    else:
+        title = f"【{keyword} | 📅每周投资复盘周报 ({label})】"
+        default_tpl = "blue"
+
+    nav = report.get("nav") or {}
+    nav_days = int(nav.get("nav_days", 0) or 0)
+    end_asset = float(nav.get("end_asset", 0.0) or 0.0)
+    cash = float(nav.get("cash", 0.0) or 0.0)
+    pos_ratio = float(nav.get("position_ratio_pct", 0.0) or 0.0)
+    pos_cnt = int(nav.get("positions_count", 0) or 0)
+    period_ret = nav.get("period_return_pct")
+    period_pnl = nav.get("period_pnl")
+    period_mdd = nav.get("period_max_drawdown_pct")
+    bench_ret = nav.get("benchmark_cum_return_pct")
+
+    template = default_tpl
+    if period_ret is not None:
+        if float(period_ret) > 0:
+            template = "green" if period == "WEEKLY" else default_tpl
+        elif float(period_ret) < -3.0:
+            template = "orange"
+
+    lines = [
+        f"**统计区间**: {start_d} ~ {end_d} | **当前持仓**: {pos_cnt} 只（仓位 {pos_ratio:.1f}%）",
+        "\n**【账户净值与回撤】**",
+    ]
+    if nav_days > 0:
+        ret_txt = f"{float(period_ret):+.2f}% ({float(period_pnl):+,.2f}元)" if period_ret is not None else "首日建账基准"
+        mdd_txt = f"{float(period_mdd):.2f}%" if period_mdd is not None else "N/A"
+        bench_txt = f" | 同期上证累计 {float(bench_ret):+.2f}%" if bench_ret is not None else ""
+        lines.append(
+            f"• 总资产: **¥{end_asset:,.2f}** (现金 ¥{cash:,.2f}) | 期初 ¥{float(nav.get('start_asset') or end_asset):,.2f}\n"
+            f"• 区间收益: **{ret_txt}** | 区间最大回撤: **{mdd_txt}**{bench_txt}\n"
+            f"• 净值覆盖: 实盘落库 {nav_days} 个交易日 ({nav.get('nav_start_date')} ~ {nav.get('nav_end_date')})"
+        )
+    else:
+        lines.append(
+            f"• 当前总资产: **¥{end_asset:,.2f}** (现金 ¥{cash:,.2f})\n"
+            "• 区间收益/回撤: ℹ️ 实盘 `daily_nav` 尚未积累该周期数据，自今日起每日 18:02 自动沉淀"
+        )
+
+    tr = report.get("trades") or {}
+    t_cnt = int(tr.get("trade_count", 0) or 0)
+    lines.append("\n**【交易与摩擦成本】**")
+    if t_cnt > 0:
+        small_cnt = int(tr.get("small_order_count", 0) or 0)
+        small_hint = f" | 单笔<2万: {small_cnt} 笔(注意最低5元佣金)" if small_cnt > 0 else ""
+        lines.append(
+            f"• 成交笔数: {t_cnt} 笔 (买 {int(tr.get('buy_count', 0))} / 卖 {int(tr.get('sell_count', 0))}) | "
+            f"成交额 ¥{float(tr.get('total_turnover', 0.0)):,.2f}\n"
+            f"• 累计税费: ¥{float(tr.get('total_fee', 0.0)):.2f} ({float(tr.get('fee_ratio_bps', 0.0)):.1f} bps){small_hint}"
+        )
+    else:
+        lines.append("• 本期无实盘成交记录。")
+
+    ml = report.get("market_light_stats") or {}
+    ml_total = int(ml.get("total_light_days", 0) or 0)
+    lines.append("\n**【大盘灯态风控分布】**")
+    if ml_total > 0:
+        lines.append(
+            f"• 🟢 绿灯 {int(ml.get('green_days', 0))} 天 | 🟡 黄灯 {int(ml.get('yellow_days', 0))} 天 | "
+            f"🔴 红灯禁买 {int(ml.get('red_days', 0))} 天 (共记录 {ml_total} 天)"
+        )
+    else:
+        lines.append("• 本期暂无 `market_light_history` 灯态记录。")
+
+    sigs = report.get("signals") or {}
+    lines.append("\n**【主策略信号归因 (`signal_outcomes`)】**")
+    lines.append(_format_signal_stats_line("实盘信号 (BUY)", sigs.get("live") or {}))
+    lines.append(_format_signal_stats_line("红灯影子 (SHADOW)", sigs.get("shadow") or {}))
+
+    mh = report.get("model_health") or {}
+    ic_val = mh.get("mean_rank_ic")
+    ic_txt = f"{float(ic_val):+.4f}" if ic_val is not None else "N/A"
+    lines.append("\n**【模型健康哨兵】**")
+    lines.append(
+        f"• 状态: **{mh.get('status_label', '暂无评估')}** | 近4周 RankIC: `{ic_txt}` | "
+        f"训练日期: `{mh.get('model_trained_date') or '未知'}`"
+    )
+    if mh.get("advice"):
+        lines.append(f"• 建议: {mh['advice']}")
+
+    if period == "ANNUAL" and report.get("monthly_breakdown"):
+        lines.append("\n**【按月收益分布】**")
+        m_parts = []
+        for mr in report["monthly_breakdown"]:
+            r_val = mr.get("return_pct")
+            r_txt = f"{float(r_val):+.2f}%" if r_val is not None else "基准"
+            m_parts.append(f"`{mr['month']}` {r_txt}")
+        lines.append("• " + " | ".join(m_parts))
+
+    if period in ("WEEKLY", "MONTHLY"):
+        wl = report.get("watchlist") or {}
+        wl_items = wl.get("items") or []
+        if wl_items:
+            lines.append(f"\n**【自选观察池快照 ({int(wl.get('count', len(wl_items)))} 只)】**")
+            top_txt = [
+                f"{x['grade']}级 {x['name']}({x['midterm_score']:.0f}分)"
+                for x in wl_items[:6]
+            ]
+            lines.append("• " + " | ".join(top_txt))
 
     return {
         "msg_type": "interactive",
@@ -1133,6 +1336,85 @@ def notify_task_finished(
         return False
 
 
+def _pace_before_send(min_interval_sec: float) -> None:
+    """进程内发送节流：确保相邻两张飞书卡片（含分片）至少间隔 min_interval_sec 秒，避免突发撞 11233。"""
+    global _LAST_SEND_MONOTONIC
+    if min_interval_sec <= 0:
+        return
+    with _SEND_PACE_LOCK:
+        now_mono = time.monotonic()
+        if _LAST_SEND_MONOTONIC > 0.0:
+            elapsed = now_mono - _LAST_SEND_MONOTONIC
+            if elapsed < min_interval_sec:
+                time.sleep(min_interval_sec - elapsed)
+        _LAST_SEND_MONOTONIC = time.monotonic()
+
+
+def _post_feishu_part_with_retry(
+    url: str,
+    part: Dict[str, Any],
+    secret: str,
+    *,
+    retry_backoffs: Tuple[float, ...],
+    min_interval_sec: float,
+) -> None:
+    """向飞书发送单张卡片，仅对瞬时限流/抖动执行退避重试（每次重算签名时间戳），最终失败必抛异常。"""
+    total_retries = len(retry_backoffs)
+    for attempt in range(total_retries + 1):
+        _pace_before_send(min_interval_sec)
+        outgoing = copy.deepcopy(part)
+        if secret:
+            ts_str = str(int(time.time()))
+            outgoing["timestamp"] = ts_str
+            outgoing["sign"] = _build_feishu_sign(ts_str, secret)
+
+        retryable = False
+        last_err: Optional[Exception] = None
+        try:
+            resp = requests.post(url, json=outgoing, timeout=10)
+        except (requests.Timeout, requests.ConnectionError) as net_exc:
+            retryable = True
+            last_err = net_exc
+        else:
+            if resp.status_code == 429:
+                retryable = True
+                last_err = RuntimeError("Feishu Webhook Rate Limited (HTTP 429)")
+            elif resp.status_code >= 500:
+                retryable = True
+                last_err = RuntimeError(f"Feishu Webhook HTTP {resp.status_code}")
+            elif resp.status_code != 200:
+                logger.error(f"飞书推送失败, HTTP {resp.status_code}: {resp.text}")
+                resp.raise_for_status()
+            else:
+                try:
+                    res_data = resp.json()
+                    code = res_data.get("code", 0)
+                    status_code = res_data.get("StatusCode", 0)
+                    if code != 0 or status_code != 0:
+                        err_msg = res_data.get("msg") or res_data.get("StatusMessage") or str(res_data)
+                        err_code = code if code != 0 else status_code
+                        retryable = err_code in FEISHU_RETRYABLE_CODES
+                        last_err = RuntimeError(f"Feishu API Rejected: {err_msg}")
+                        if not retryable:
+                            logger.error(f"飞书 API 拒绝下发: {err_msg} (code: {err_code})")
+                except ValueError:
+                    pass
+
+        if last_err is None:
+            return
+
+        if retryable and attempt < total_retries:
+            wait_sec = float(retry_backoffs[attempt]) + random.uniform(0.2, 0.8)
+            logger.warning(
+                f"飞书推送触发瞬时限流/抖动 ({last_err})，{wait_sec:.2f}s 后执行第 {attempt + 1}/{total_retries} 次重试..."
+            )
+            time.sleep(wait_sec)
+            continue
+
+        logger.error(f"飞书推送最终失败: {last_err}")
+        raise last_err
+
+
 def send_feishu_card(
     card_json: Dict[str, Any],
     webhook_url: Optional[str] = None,
@@ -1141,12 +1423,15 @@ def send_feishu_card(
     priority: str = "normal",
     cooldown_sec: int = 300,
     db_path: Optional[str] = None,
+    retry_backoffs: Optional[Tuple[float, ...]] = None,
+    min_interval_sec: Optional[float] = None,
 ) -> bool:
     """
     发送飞书卡片：
-    - 支持 FEISHU_SECRET 官方 HMAC-SHA256 签名
+    - 支持 FEISHU_SECRET 官方 HMAC-SHA256 签名（每次重试刷新时间戳）
     - 自动注入自定义关键字与 wide_screen_mode
-    - >18KB 自动分片顺序发送
+    - >18KB 自动分片顺序发送，片间及相邻调用节流防撞群限流 (11233)
+    - 仅对 HTTP 429 / 5xx / 11232 / 11233 / 19006 / 超时与连接异常做指数退避重试
     - 支持免打扰时段（紧急止损/熔断/异常绝不静音）与 SQLite 防刷屏去重（失败自动释放认领）
     - 严禁静默吞咽 429 与网络异常
     """
@@ -1189,30 +1474,17 @@ def send_feishu_card(
 
         cards_to_send = split_feishu_card_if_oversized(prepared)
         secret = getattr(settings, "FEISHU_SECRET", "").strip()
+        eff_backoffs = FEISHU_RETRY_BACKOFFS if retry_backoffs is None else retry_backoffs
+        eff_interval = FEISHU_MIN_SEND_INTERVAL_SEC if min_interval_sec is None else min_interval_sec
 
         for part in cards_to_send:
-            outgoing = copy.deepcopy(part)
-            if secret:
-                ts_str = str(int(time.time()))
-                outgoing["timestamp"] = ts_str
-                outgoing["sign"] = _build_feishu_sign(ts_str, secret)
-
-            resp = requests.post(url, json=outgoing, timeout=10)
-            if resp.status_code == 429:
-                logger.error("飞书推送触发 429 Too Many Requests 限流，请减缓发送频次！")
-                raise RuntimeError("Feishu Webhook Rate Limited (HTTP 429)")
-            if resp.status_code != 200:
-                logger.error(f"飞书推送失败, HTTP {resp.status_code}: {resp.text}")
-                resp.raise_for_status()
-
-            try:
-                res_data = resp.json()
-                if res_data.get("code", 0) != 0 or res_data.get("StatusCode", 0) != 0:
-                    err_msg = res_data.get("msg") or res_data.get("StatusMessage") or str(res_data)
-                    logger.error(f"飞书 API 拒绝下发: {err_msg} (code: {res_data.get('code')})")
-                    raise RuntimeError(f"Feishu API Rejected: {err_msg}")
-            except ValueError:
-                pass
+            _post_feishu_part_with_retry(
+                url,
+                part,
+                secret,
+                retry_backoffs=eff_backoffs,
+                min_interval_sec=eff_interval,
+            )
 
         if claimed and event_key and db_path:
             _mark_notify_sent(db_path, event_key)

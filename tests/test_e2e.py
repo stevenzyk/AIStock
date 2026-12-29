@@ -43,8 +43,8 @@ def test_daemon_scheduler_init():
     daemon = QuantDaemon()
     daemon.start()
     jobs = daemon.scheduler.get_jobs()
-    # 验证 v5 规范中的 8 阶段自动化时序任务全部注册
-    assert len(jobs) == 8
+    # 验证 v5 规范中的 8 阶段核心任务 + 周报 + 月末/年末收盘总结全部注册 (共 10 项)
+    assert len(jobs) == 10
     job_ids = [j.id for j in jobs]
     assert "tdx_sync_quotes" in job_ids
     assert "sync_data" in job_ids
@@ -54,6 +54,8 @@ def test_daemon_scheduler_init():
     assert "weekly_rebalance" in job_ids
     assert "intraday_monitor" in job_ids
     assert "next_day_auction" in job_ids
+    assert "weekly_report" in job_ids
+    assert "periodic_close_reports" in job_ids
     daemon.scheduler.shutdown(wait=False)
 
 def test_is_trading_time():

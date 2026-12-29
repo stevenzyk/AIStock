@@ -271,7 +271,9 @@ def test_daemon_eod_isolates_watchlist_from_exit_plan_and_records_audit(monkeypa
     }
 
     from src.scheduler.daemon import QuantDaemon
+    from src.scheduler.task_tracker import TaskExecutionTracker
     d = QuantDaemon()
+    d.tracker = TaskExecutionTracker(status_file=str(tmp_path / "task_status.json"))
     d.settings = settings
 
     with (

@@ -208,6 +208,9 @@ def test_feishu_hmac_signing_chunking_and_noise_control(monkeypatch, tmp_path):
     assert "sign" in posted_payloads[0] and "timestamp" in posted_payloads[0]
 
     # 4. SQLite notify_noise_state 失败释放 claim，重试仍能触发
+    import src.notify.feishu as feishu_mod
+    monkeypatch.setattr(feishu_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(feishu_mod, "_LAST_SEND_MONOTONIC", 0.0)
     monkeypatch.setattr(settings, "FEISHU_QUIET_HOURS", "")
     db_file = str(tmp_path / "notify.db")
 
@@ -303,5 +306,97 @@ def test_build_weekly_predecision_card_normal_and_freeze():
     assert freeze_card["card"]["header"]["template"] == "orange"
     assert "大盘系统性熔断生效中" in freeze_card["card"]["elements"][0]["text"]["content"]
     assert "RED红灯" in freeze_card["card"]["elements"][0]["text"]["content"]
+
+
+def test_send_feishu_card_retries_transient_errors_and_paces(monkeypatch):
+    import pytest
+    import requests
+    import src.notify.feishu as feishu_mod
+    from src.config import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "reload_from_env", lambda force=False: False)
+    monkeypatch.setattr(settings, "FEISHU_QUIET_HOURS", "")
+    monkeypatch.setattr(settings, "FEISHU_SECRET", "SEC_retry_test")
+    monkeypatch.setattr(settings, "FEISHU_KEYWORD", "AIStock")
+
+    card = build_portfolio_sync_card(50000.0, 50000.0, 0)
+
+    class _JsonResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+    # 1. 瞬时 11232 -> 19006 -> 0：第 3 次成功，退避区间正确，且每次重算签名时间戳
+    sleeps = []
+    sent_payloads = []
+    ts_values = iter([1700000100.0, 1700000103.0, 1700000109.0])
+    responses_1 = iter([
+        _JsonResp(200, {"code": 11232, "msg": "frequency limited"}),
+        _JsonResp(200, {"code": 19006, "msg": "internal error"}),
+        _JsonResp(200, {"code": 0, "msg": "success"}),
+    ])
+    monkeypatch.setattr(feishu_mod, "_LAST_SEND_MONOTONIC", 0.0)
+    monkeypatch.setattr(feishu_mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(feishu_mod.time, "time", lambda: next(ts_values))
+    monkeypatch.setattr(requests, "post", lambda url, json=None, timeout=None: sent_payloads.append(json) or next(responses_1))
+
+    assert send_feishu_card(card, webhook_url="https://open.feishu.cn/test", min_interval_sec=0.0) is True
+    assert len(sent_payloads) == 3
+    assert len(sleeps) == 2
+    assert 2.2 <= sleeps[0] <= 2.8
+    assert 5.2 <= sleeps[1] <= 5.8
+    assert [p["timestamp"] for p in sent_payloads] == ["1700000100", "1700000103", "1700000109"]
+    assert len({p["sign"] for p in sent_payloads}) == 3
+
+    # 2. 持续 11233：耗尽 3 次重试（共 4 次请求）后必须抛出异常，严禁静默吞掉
+    sleeps.clear()
+    calls_2 = [0]
+    monkeypatch.setattr(feishu_mod, "_LAST_SEND_MONOTONIC", 0.0)
+    monkeypatch.setattr(feishu_mod.time, "time", lambda: 1700000200.0)
+
+    def _always_11233(url, json=None, timeout=None):
+        calls_2[0] += 1
+        return _JsonResp(200, {"code": 11233, "msg": "chat rate limit"})
+
+    monkeypatch.setattr(requests, "post", _always_11233)
+    with pytest.raises(RuntimeError, match="chat rate limit"):
+        send_feishu_card(card, webhook_url="https://open.feishu.cn/test", min_interval_sec=0.0)
+    assert calls_2[0] == 4
+    assert len(sleeps) == 3
+
+    # 3. 不可重试错误 19024：仅 1 次请求、0 次重试 sleep
+    sleeps.clear()
+    calls_3 = [0]
+    monkeypatch.setattr(feishu_mod, "_LAST_SEND_MONOTONIC", 0.0)
+
+    def _err_19024(url, json=None, timeout=None):
+        calls_3[0] += 1
+        return _JsonResp(200, {"code": 19024, "msg": "Key Words Not Found"})
+
+    monkeypatch.setattr(requests, "post", _err_19024)
+    with pytest.raises(RuntimeError, match="Key Words Not Found"):
+        send_feishu_card(card, webhook_url="https://open.feishu.cn/test", min_interval_sec=0.0)
+    assert calls_3[0] == 1
+    assert sleeps == []
+
+    # 4. 连续两次发送间隔仅 0.2s 时，节流应补睡 ~1.0s
+    sleeps.clear()
+    mono_vals = iter([100.0, 100.0, 100.2, 101.2])
+    monkeypatch.setattr(feishu_mod, "_LAST_SEND_MONOTONIC", 0.0)
+    monkeypatch.setattr(feishu_mod.time, "monotonic", lambda: next(mono_vals))
+    monkeypatch.setattr(requests, "post", lambda url, json=None, timeout=None: _JsonResp(200, {"code": 0}))
+
+    assert send_feishu_card(card, webhook_url="https://open.feishu.cn/test") is True
+    assert send_feishu_card(card, webhook_url="https://open.feishu.cn/test") is True
+    assert len(sleeps) == 1
+    assert abs(sleeps[0] - (feishu_mod.FEISHU_MIN_SEND_INTERVAL_SEC - 0.2)) < 1e-6
 
 

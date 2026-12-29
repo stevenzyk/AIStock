@@ -14,7 +14,7 @@ from src.notify.feishu import notify_task_finished
 
 logger = setup_quant_logger("quant")
 
-_WEEKLY_WORKLOADS = {"weekend_retrain", "weekly_decision", "weekly_rebalance"}
+_WEEKLY_WORKLOADS = {"weekend_retrain", "weekly_report", "weekly_decision", "weekly_rebalance"}
 
 
 def _get_claim_occurrence(task_id: str, today: Optional[datetime.date] = None) -> str:
@@ -430,8 +430,8 @@ class QuantDaemon:
         self.scheduler.add_job(self.job_tdx_sync_quotes, 'cron', hour=15, minute=5, day_of_week='mon-fri', id='tdx_sync_quotes', kwargs={'only_trading_day': True, 'claim_slot': True})
         # 2. 交易日 17:30 双源交叉校验对账
         self.scheduler.add_job(self.job_sync_data, 'cron', hour=17, minute=30, day_of_week='mon-fri', id='sync_data', kwargs={'only_trading_day': True, 'claim_slot': True})
-        # 3. 交易日 18:00 大盘熔断信号确立
-        self.scheduler.add_job(self.job_circuit_breaker_check, 'cron', hour=18, minute=0, day_of_week='mon-fri', id='circuit_breaker_check', kwargs={'only_trading_day': True, 'claim_slot': True})
+        # 3. 交易日 18:02 大盘熔断信号确立 (错开整点 18:00 飞书公共网关洪峰)
+        self.scheduler.add_job(self.job_circuit_breaker_check, 'cron', hour=18, minute=2, day_of_week='mon-fri', id='circuit_breaker_check', kwargs={'only_trading_day': True, 'claim_slot': True})
         # 4. 周末 20:00 模型增量重训
         self.scheduler.add_job(self.job_weekend_retrain, 'cron', day_of_week='sun', hour=20, minute=0, id='weekend_retrain', kwargs={'claim_slot': True})
         # 5. 周一/本周首交易日 09:12 截面预测与双票决策 (周二~周五若存在周中补位计划则仅补空槽位)
@@ -442,6 +442,10 @@ class QuantDaemon:
         self.scheduler.add_job(self.job_intraday_monitor, 'interval', seconds=60, id='intraday_monitor')
         # 8. 次日 09:15 T+1 违约强平与熔断指令
         self.scheduler.add_job(self.job_next_day_auction, 'cron', day_of_week='mon-fri', hour=9, minute=15, id='next_day_auction', kwargs={'only_trading_day': True, 'claim_slot': True})
+        # 9. 每周日 20:05 投资复盘周报 (紧随 20:00 模型哨兵评估)
+        self.scheduler.add_job(self.job_weekly_report, 'cron', day_of_week='sun', hour=20, minute=5, id='weekly_report', kwargs={'claim_slot': True})
+        # 10. 月末/年末最后交易日 18:08 收盘总结简报 (月报 / 年报)
+        self.scheduler.add_job(self.job_periodic_close_reports, 'cron', day_of_week='mon-fri', hour=18, minute=8, id='periodic_close_reports', kwargs={'only_trading_day': True, 'claim_slot': True})
         
         self.scheduler.start()
 
@@ -674,9 +678,30 @@ class QuantDaemon:
                     "actions": defensive_actions,
                 })
 
+            # 每日 18:02 实盘净值快照落库至 daily_nav（供日报/周报/月报/年报真实计算区间收益与回撤）
+            account_summary: Optional[Dict[str, Any]] = None
+            try:
+                if db_path and os.path.exists(os.path.dirname(db_path)):
+                    from src.notify.periodic_reports import record_live_daily_nav
+                    sh_idx_info = cb.get("sh_index") if isinstance(cb.get("sh_index"), dict) else {}
+                    bench_chg = sh_idx_info.get("change_pct")
+                    account_summary = record_live_daily_nav(
+                        db_path=db_path,
+                        trade_date=cutoff_date,
+                        live_portfolio=p_data,
+                        benchmark_return=bench_chg,
+                        account_type="LIVE",
+                    )
+            except Exception as nav_exc:
+                logger.warning(f"[每日 18:02 实盘净值落库异常]: {nav_exc}")
+
             # 每日 18:00 持仓盘后健康体检（无论红黄绿灯，只要有持仓即体检：24h公告排雷 + 破MA20&CMF20<-0.05共振）
             # 同时只读刷新独立观察池现价与舆情备注，并完整落盘 intelligence_audit.json（观察池绝不进入 eod_exit_plan.json）
             eod_high_risk_exits = []
+            eod_health_items: List[Dict[str, Any]] = []
+            eod_evidence_warning = ""
+            wl_latest_for_card: Dict[str, Any] = {}
+            pending_wl_alert: Optional[Tuple[Dict[str, Any], List[str], Dict[str, Any]]] = None
             try:
                 from src.execution.watchlist import load_watchlist, refresh_watchlist_prices, update_watchlist_risk_notes
                 from src.risk.intelligence_audit import record_intelligence_audit_run
@@ -685,6 +710,7 @@ class QuantDaemon:
 
                 wl_data = load_watchlist(self.settings)
                 wl_items = wl_data.get("items") or {}
+                wl_latest_for_card = wl_items
             except Exception as wexc:
                 logger.warning(f"[每日 18:00 观察池加载失败]: {wexc}")
                 wl_items = {}
@@ -692,7 +718,6 @@ class QuantDaemon:
             if positions or wl_items:
                 try:
                     from src.risk.holding_health import evaluate_holdings_eod_health
-                    from src.notify.feishu import build_eod_holding_health_card, send_feishu_card
 
                     targets = []
                     stock_roles: Dict[str, str] = {}
@@ -727,6 +752,8 @@ class QuantDaemon:
                             history_df=holding_hist_df,
                         )
                         eod_high_risk_exits = health_res.get("high_risk_exits") or []
+                        eod_health_items = health_res.get("items") or []
+                        eod_evidence_warning = str(health_res.get("evidence_warning", "") or "")
                         eod_health_file = os.path.join(self.settings.PORTFOLIO_DIR, "eod_holding_health.json")
                         atomic_write_json(eod_health_file, {
                             **health_res,
@@ -739,21 +766,6 @@ class QuantDaemon:
                             "exits": eod_high_risk_exits,
                             "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         })
-                        health_card = build_eod_holding_health_card(
-                            date_str=cutoff_date,
-                            market_light=light,
-                            items=health_res.get("items") or [],
-                            evidence_warning=str(health_res.get("evidence_warning", "") or ""),
-                            indices=cb_indices_payload,
-                            market_light_detail=cb_ml_detail,
-                        )
-                        _dispatch_feishu_card(
-                            send_feishu_card,
-                            health_card,
-                            event_key=f"eod_holding_health_{cutoff_date}",
-                            priority="critical" if eod_high_risk_exits else "normal",
-                            db_path=db_path,
-                        )
 
                     # 2. 全量舆情透明审计落盘（覆盖实盘 + 观察池；db_path=None 避免与上方实盘体检重复触发 SQLite SimHash 去重抑制）
                     audit_override = apply_risk_override(
@@ -773,7 +785,7 @@ class QuantDaemon:
                     except Exception as aexc:
                         logger.warning(f"[每日 18:00 舆情审计落盘失败]: {aexc}")
 
-                    # 3. 观察池只读刷新（现价 + 舆情标签 + A~D 评级与晋升 A 级飞书提醒，绝不触发实盘卖出/强平）
+                    # 3. 观察池只读刷新（现价 + 舆情标签 + A~D 评级持久化，A 级飞书提醒延后至日报主卡之后推送）
                     if wl_items:
                         try:
                             risk_by_code = {
@@ -796,8 +808,15 @@ class QuantDaemon:
                                 settings=self.settings,
                                 today_str=cutoff_date,
                             )
+                            wl_ratings = wl_eval.get("ratings") or {}
+                            update_watchlist_ratings(
+                                wl_ratings,
+                                alerted_codes=set(),
+                                alert_date=None,
+                                settings=self.settings,
+                            )
+                            wl_latest_for_card = load_watchlist(self.settings).get("items") or wl_latest
                             promoted = wl_eval.get("promoted_to_a") or []
-                            alerted_codes = set()
                             if promoted and bool(getattr(self.settings, "WATCHLIST_ALERT_ENABLED", True)):
                                 a_codes = sorted(str(p.get("code", "")) for p in promoted if p.get("code"))
                                 opp_card = build_watchlist_opportunity_card(
@@ -805,21 +824,7 @@ class QuantDaemon:
                                     market_light=light,
                                     promoted_items=promoted,
                                 )
-                                sent_ok = _dispatch_feishu_card(
-                                    send_feishu_card,
-                                    opp_card,
-                                    event_key=f"watchlist_grade_a_{cutoff_date}_{'_'.join(a_codes)}",
-                                    priority="normal",
-                                    db_path=db_path,
-                                )
-                                if sent_ok:
-                                    alerted_codes = set(a_codes)
-                            update_watchlist_ratings(
-                                wl_eval.get("ratings") or {},
-                                alerted_codes=alerted_codes,
-                                alert_date=cutoff_date if alerted_codes else None,
-                                settings=self.settings,
-                            )
+                                pending_wl_alert = (opp_card, a_codes, wl_ratings)
                         except Exception as w_upd_exc:
                             logger.warning(f"[每日 18:00 观察池只读更新/评级异常]: {w_upd_exc}")
                 except Exception as hexc:
@@ -866,6 +871,76 @@ class QuantDaemon:
                 logger.warning(f"[每日 18:00 周中补位计划评估异常]: {fexc}")
                 fillin_summary = f"评估异常: {fexc}"
 
+            # 每日 18:02 自动流式回填 signal_outcomes 中未满 T+10 的主策略推荐信号收益与 MAE（低内存 < 5MB）
+            outcome_summary = "无待回填信号"
+            try:
+                if os.path.exists(self.settings.DB_FILE):
+                    from src.execution.outcome_eval import evaluate_pending_signals_from_parquet
+                    eval_res = evaluate_pending_signals_from_parquet(
+                        data_dir=self.settings.DATA_DIR,
+                        db_path=self.settings.DB_FILE,
+                        entry_anchor="same_open",
+                    )
+                    eval_cnt = int(eval_res.get("evaluated_count", 0) or 0)
+                    t5_cnt = int(eval_res.get("t5_sample_count", 0) or 0)
+                    if t5_cnt > 0:
+                        outcome_summary = f"更新 {eval_cnt} 条 (T+5胜率 {float(eval_res.get('win_rate_t5', 0.0)):.1f}%)"
+                    elif eval_cnt > 0:
+                        outcome_summary = f"更新 {eval_cnt} 条 (待满5日)"
+            except Exception as oexc:
+                logger.warning(f"[每日 18:02 信号归因自动回填异常]: {oexc}")
+                outcome_summary = f"回填异常: {oexc}"
+
+            # 统一推送增强版每日收市日报（即使空仓也汇报总资产/大盘灯态/观察池/周中补位/归因）
+            try:
+                from src.notify.feishu import build_eod_holding_health_card, send_feishu_card
+
+                health_card = build_eod_holding_health_card(
+                    date_str=cutoff_date,
+                    market_light=light,
+                    items=eod_health_items,
+                    evidence_warning=eod_evidence_warning,
+                    indices=cb_indices_payload,
+                    market_light_detail=cb_ml_detail,
+                    account_summary=account_summary,
+                    watchlist_items=wl_latest_for_card,
+                    outcome_summary=outcome_summary,
+                    fillin_summary=fillin_summary,
+                )
+                _dispatch_feishu_card(
+                    send_feishu_card,
+                    health_card,
+                    event_key=f"eod_holding_health_{cutoff_date}",
+                    priority="critical" if eod_high_risk_exits else "normal",
+                    db_path=db_path,
+                )
+            except Exception as hsend_exc:
+                logger.error(f"[每日 18:00 持仓盘后体检飞书推送失败]: {hsend_exc}")
+
+            # 若有观察池晋升 A 级标的，在日报主卡之后单独推送机会提醒，并在成功送达后回写 last_alerted_date
+            if pending_wl_alert is not None:
+                opp_card, a_codes, wl_ratings = pending_wl_alert
+                try:
+                    from src.execution.watchlist import update_watchlist_ratings
+                    from src.notify.feishu import send_feishu_card
+
+                    sent_ok = _dispatch_feishu_card(
+                        send_feishu_card,
+                        opp_card,
+                        event_key=f"watchlist_grade_a_{cutoff_date}_{'_'.join(a_codes)}",
+                        priority="normal",
+                        db_path=db_path,
+                    )
+                    if sent_ok:
+                        update_watchlist_ratings(
+                            wl_ratings,
+                            alerted_codes=set(a_codes),
+                            alert_date=cutoff_date,
+                            settings=self.settings,
+                        )
+                except Exception as wsend_exc:
+                    logger.error(f"[每日 18:00 观察池机会飞书推送失败]: {wsend_exc}")
+
             three_idx_line = self._summarize_three_indices_one_line(cb)
             metrics = {
                 "核算基准日": cb.get("date", "最新"),
@@ -880,12 +955,13 @@ class QuantDaemon:
                 "持仓防守动作数": len(defensive_actions),
                 "盘后体检高危数": len(eod_high_risk_exits),
                 "周中补位计划": fillin_summary,
+                "信号归因回填": outcome_summary,
             }
             if three_idx_line:
                 metrics["三大指数 20MA"] = three_idx_line
             return desc, metrics
 
-        return self.execute_task("circuit_breaker_check", "三大指数 20MA 联动熔断核算", "交易日 18:00", _action, claim_slot=claim_slot)
+        return self.execute_task("circuit_breaker_check", "三大指数 20MA 联动熔断核算", "交易日 18:02", _action, claim_slot=claim_slot)
 
     def job_weekend_retrain(self, claim_slot: bool = False, force_retrain: bool = False):
         def _action():
@@ -1016,6 +1092,102 @@ class QuantDaemon:
 
         return self.execute_task("weekend_retrain", "周末模型增量重训", "每周日 20:00", _action, claim_slot=claim_slot)
 
+    def job_weekly_report(self, claim_slot: bool = False):
+        def _action():
+            from src.notify.feishu import build_periodic_digest_card, send_feishu_card
+            from src.notify.periodic_reports import build_period_report_data
+
+            today_str = datetime.date.today().strftime("%Y-%m-%d")
+            db_path = self.settings.DB_FILE if os.path.exists(os.path.dirname(self.settings.DB_FILE)) else None
+            report = build_period_report_data("WEEKLY", as_of_date=today_str, settings=self.settings)
+            card = build_periodic_digest_card(report)
+            _dispatch_feishu_card(
+                send_feishu_card,
+                card,
+                event_key=f"weekly_digest_{report['period_label']}",
+                cooldown_sec=86400 * 3,
+                priority="normal",
+                db_path=db_path,
+            )
+            nav = report.get("nav") or {}
+            ret = nav.get("period_return_pct")
+            ret_txt = f"{float(ret):+.2f}%" if ret is not None else "待积累净值"
+            summary = f"每周复盘周报 ({report['period_label']}) 已推送飞书 | 资产 ¥{float(nav.get('end_asset', 0.0)):,.2f} | 周收益 {ret_txt}"
+            return summary, {"周期": report["period_label"], "净值天数": nav.get("nav_days", 0)}
+
+        return self.execute_task(
+            "weekly_report",
+            "每周投资复盘周报",
+            "每周日 20:05",
+            _action,
+            send_feishu_on_success=False,
+            claim_slot=claim_slot,
+        )
+
+    def job_periodic_close_reports(
+        self,
+        only_trading_day: bool = False,
+        claim_slot: bool = False,
+        *,
+        force_monthly: bool = False,
+        force_annual: bool = False,
+    ):
+        today_dt = datetime.date.today()
+        if only_trading_day and not market_time.is_trading_day(today_dt):
+            logger.info("[月末/年末收盘总结] 今日为非交易日，自动跳过。")
+            return "非交易日跳过", None
+
+        is_month_end = bool(force_monthly or market_time.is_last_trading_day_of_month(today_dt))
+        is_year_end = bool(force_annual or market_time.is_last_trading_day_of_year(today_dt))
+        if not is_month_end and not is_year_end:
+            return "非月末/年末最后交易日，跳过", None
+
+        def _action():
+            from src.notify.feishu import build_periodic_digest_card, send_feishu_card
+            from src.notify.periodic_reports import build_period_report_data
+
+            today_str = today_dt.strftime("%Y-%m-%d")
+            db_path = self.settings.DB_FILE if os.path.exists(os.path.dirname(self.settings.DB_FILE)) else None
+            sent_labels: List[str] = []
+
+            if is_month_end:
+                m_report = build_period_report_data("MONTHLY", as_of_date=today_str, settings=self.settings)
+                m_card = build_periodic_digest_card(m_report)
+                _dispatch_feishu_card(
+                    send_feishu_card,
+                    m_card,
+                    event_key=f"monthly_digest_{m_report['period_label']}",
+                    cooldown_sec=86400 * 7,
+                    priority="normal",
+                    db_path=db_path,
+                )
+                sent_labels.append(f"月报({m_report['period_label']})")
+
+            if is_year_end:
+                a_report = build_period_report_data("ANNUAL", as_of_date=today_str, settings=self.settings)
+                a_card = build_periodic_digest_card(a_report)
+                _dispatch_feishu_card(
+                    send_feishu_card,
+                    a_card,
+                    event_key=f"annual_digest_{a_report['period_label']}",
+                    cooldown_sec=86400 * 14,
+                    priority="normal",
+                    db_path=db_path,
+                )
+                sent_labels.append(f"年报({a_report['period_label']})")
+
+            summary = f"已推送收盘总结简报: {'、'.join(sent_labels)}"
+            return summary, {"推送份数": len(sent_labels), "日期": today_str}
+
+        return self.execute_task(
+            "periodic_close_reports",
+            "月末/年末收盘总结简报",
+            "月末/年末最后交易日 18:08",
+            _action,
+            send_feishu_on_success=False,
+            claim_slot=claim_slot,
+        )
+
     def job_weekly_decision(self, only_trading_day: bool = False, claim_slot: bool = False, fill_only: bool = False):
         today_dt = datetime.date.today()
         today_str_gate = today_dt.strftime("%Y-%m-%d")
@@ -1127,6 +1299,33 @@ class QuantDaemon:
                     "orders": []
                 }
                 atomic_write_json(self.settings.PENDING_ORDERS_FILE, pending_data)
+
+                # 红灯禁买期同步登记 Top-2 影子候选供离线样本外归因（与实盘 BUY 严格隔离）
+                try:
+                    from src.execution.outcome_eval import record_pending_signals
+                    explicit_shadows = [
+                        c for c in admitted_candidates
+                        if ("选入组合" in str(c.get("status", "")) or "跨行业选入" in str(c.get("status", "")))
+                    ]
+                    shadow_picks = (explicit_shadows or admitted_candidates)[:2]
+                    if shadow_picks:
+                        record_pending_signals(
+                            [
+                                {
+                                    "signal_date": today_str,
+                                    "code": c.get("code", ""),
+                                    "name": c.get("name", ""),
+                                    "score": c.get("score", 0.0),
+                                    "rank": c.get("rank", 0),
+                                    "action": "FREEZE_SHADOW",
+                                    "entry_price": c.get("price", 0.0),
+                                }
+                                for c in shadow_picks
+                            ],
+                            db_path=self.settings.DB_FILE,
+                        )
+                except Exception as s_exc:
+                    logger.warning(f"[周频截面预测] 登记熔断影子信号失败: {s_exc}")
 
                 pre_card = build_weekly_predecision_card(
                     date_str=today_str,
@@ -1678,6 +1877,33 @@ class QuantDaemon:
             buys = [o for o in orders if o.get("action") == "BUY"]
             sells = [o for o in orders if o.get("action") == "SELL"]
             holds = [o for o in orders if o.get("action") == "HOLD"]
+
+            # 09:26 集合竞价校准终稿买入信号落库至 signal_outcomes，供每日 18:02 自动回填归因
+            if buys:
+                try:
+                    from src.execution.outcome_eval import record_pending_signals
+                    pool_lookup = {
+                        str(c.get("code", "")).split(".")[0].zfill(6): c
+                        for c in (p_data.get("candidate_pool") or [] if isinstance(p_data, dict) else [])
+                        if isinstance(c, dict) and c.get("code")
+                    }
+                    sig_action = "FILLIN_BUY" if mode_label == "MIDWEEK_FILLIN" else "BUY"
+                    buy_sigs = []
+                    for o in buys:
+                        oc = str(o.get("code", "")).split(".")[0].zfill(6)
+                        meta = pool_lookup.get(oc, {})
+                        buy_sigs.append({
+                            "signal_date": today_str,
+                            "code": oc,
+                            "name": o.get("name", meta.get("name", "")),
+                            "score": o.get("score", meta.get("score", 0.0)),
+                            "rank": o.get("rank", meta.get("rank", 0)),
+                            "action": sig_action,
+                            "entry_price": o.get("order_price", meta.get("price", 0.0)),
+                        })
+                    record_pending_signals(buy_sigs, db_path=settings.DB_FILE)
+                except Exception as b_exc:
+                    logger.warning(f"[周调仓开盘校准] 登记买入信号至 signal_outcomes 失败: {b_exc}")
             card = build_weekly_rebalance_card(
                 today_str,
                 sells=sells,

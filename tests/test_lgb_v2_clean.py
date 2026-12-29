@@ -25,7 +25,15 @@ def test_alpha158_v2_dimensionless_features_and_excluded_cols():
     feat = compute_alpha_features(df)
     for col in ("macd_hist_pct", "consolidation_rel_20d", "turn_ma5", "turn_ratio_20d"):
         assert col in feat.columns
-    for ex_col in ("close_ma5", "vol_ma5", "macd_hist", "consolidation_days_20d", "days_since_filing"):
+    for ex_col in (
+        "close_ma5",
+        "vol_ma5",
+        "macd_hist",
+        "consolidation_days_20d",
+        "days_since_filing",
+        "roe_qoq_change",
+        "net_profit_growth_accel",
+    ):
         assert ex_col in MODEL_EXCLUDED_RAW_SCALE_COLS
     # 因果性：首行必须保持 NaN
     assert pd.isna(feat["macd_hist_pct"].iloc[0])

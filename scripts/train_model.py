@@ -1,4 +1,5 @@
 import os
+import gc
 import sys
 import time
 import glob
@@ -14,7 +15,7 @@ import numpy as np
 from src.config import get_settings
 from src.utils.logger import setup_quant_logger
 from src.factors.alpha158 import MODEL_EXCLUDED_RAW_SCALE_COLS, compute_alpha_features
-from src.factors.fundamental import merge_fundamental_features
+from src.factors.fundamental import FUNDAMENTAL_COLS, merge_fundamental_features
 from src.models.lgb_model import QuantLGBModel, cross_sectional_standardize
 from src.utils.system_guard import LowMemoryGuardError, check_retrain_ram_guard
 
@@ -207,19 +208,26 @@ def train_pipeline(
         except Exception as sw_exc:
             logger.warning(f"合并 industry_sw.parquet 失败，回退全市场中位数: {sw_exc}")
 
-    # 1. 计算无未来函数价量特征 (含 V2 无量纲补充特征)
+    # 1. 计算无未来函数价量特征 (含 V2 无量纲补充 + V3a 昼夜/CPV 特征)，即刻压缩 float32 防峰值 OOM
     features = compute_alpha_features(df)
+    feat_fcols = features.select_dtypes(include=[np.floating]).columns
+    if len(feat_fcols) > 0:
+        features[feat_fcols] = features[feat_fcols].astype(np.float32)
+    gc.collect()
 
-    # 2. 融合 PIT 通达信财务宽表
+    # 2. 融合 PIT 通达信财务宽表（仅传轻量 2 列键表做 merge_asof 后逐列赋回，避免整表复制 OOM）
     pit_panel_path = os.path.join(settings.FINANCE_DIR, "finance_panel.parquet")
     ind_path = os.path.join(settings.FINANCE_DIR, "finance_indicators.parquet")
     chosen_fin = finance_path or (pit_panel_path if os.path.exists(pit_panel_path) else ind_path)
     finance_df = pd.read_parquet(chosen_fin) if chosen_fin and os.path.exists(chosen_fin) else None
+    has_finance_df = finance_df is not None
 
-    features["code"] = df["code"].values
-    features["date"] = df["date"].values
-    features = merge_fundamental_features(features, finance_df)
-    features = features.drop(columns=["code", "date", "effective_date"], errors="ignore")
+    fin_aligned = merge_fundamental_features(df[["code", "date"]], finance_df)
+    for col in FUNDAMENTAL_COLS:
+        if col in fin_aligned.columns:
+            features[col] = pd.to_numeric(fin_aligned[col], errors="coerce").astype(np.float32).to_numpy()
+    del fin_aligned, finance_df
+    gc.collect()
 
     if clean_features:
         drop_cols = [c for c in MODEL_EXCLUDED_RAW_SCALE_COLS if c in features.columns]
@@ -231,7 +239,6 @@ def train_pipeline(
             logger.info(f"🧹 [V2特征清洗] 已剔除原始量纲/死列 ({len(final_drop)}): {final_drop}")
 
     # 3. 构造严格可执行的 T+1 开盘 -> T+5 收盘 超额收益标签（转 float32 并及时释放中间面板防高内存峰值）
-    import gc
 
     target = build_forward_target(
         df,
@@ -323,7 +330,7 @@ def train_pipeline(
         "model_size_kb": file_size_kb,
         "trained_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "market_data_file": data_source_label,
-        "finance_file": os.path.basename(chosen_fin) if finance_df is not None else "无本地财务宽表(NaN分支)",
+        "finance_file": os.path.basename(chosen_fin) if has_finance_df else "无本地财务宽表(NaN分支)",
     }
     try:
         from src.storage.json_storage import atomic_write_json

@@ -15,6 +15,9 @@ MODEL_EXCLUDED_RAW_SCALE_COLS = (
     "ocf_to_np",
     # V3 实证：该列占据 ~28% 分裂增益但拉低全市场 OOS RankIC -0.010（代理财报季日历指纹），默认排除出训练
     "days_since_filing",
+    # V3 5 偏移 + 合格池 Top-K 判决实证：虽抬高粗排 IC，但显著恶化头部 Top-5/Top-10 超额与 5 偏移 Sharpe，默认排除出训练
+    "roe_qoq_change",
+    "net_profit_growth_accel",
 )
 
 

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import ipaddress
 import logging
 import os
+import re
 import socket
 import time
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import requests
 
@@ -255,16 +257,107 @@ def fetch_eastmoney_7x24(timeout: float = 8.0) -> List[Dict[str, Any]]:
     return items
 
 
+_SHANGHAI_TZ = datetime.timezone(datetime.timedelta(hours=8))
+_CLS_CODE_PREFIX_RE = re.compile(r"^(?:sh|sz|bj)", re.IGNORECASE)
+
+
+def _normalize_cls_related_codes(stock_list: Any) -> List[str]:
+    if not isinstance(stock_list, list):
+        return []
+    codes: List[str] = []
+    for entry in stock_list:
+        raw = ""
+        if isinstance(entry, dict):
+            raw = str(entry.get("StockID") or entry.get("code") or entry.get("secCode") or "").strip()
+        elif isinstance(entry, str):
+            raw = entry.strip()
+        if not raw:
+            continue
+        cleaned = _CLS_CODE_PREFIX_RE.sub("", raw).split(".")[0].strip()
+        if cleaned.isdigit() and len(cleaned) <= 6:
+            cleaned = cleaned.zfill(6)
+        if cleaned and cleaned not in codes:
+            codes.append(cleaned)
+    return codes
+
+
+def fetch_cls_7x24(timeout: float = 8.0, count: int = 30) -> List[Dict[str, Any]]:
+    """
+    拉取财联社 7x24 官方电报 (https://www.cls.cn/v1/roll/get_roll_list)。
+    纯 HTTP + 标准库动态签名 (md5(sha1(urlencode(params))))，走 _safe_http_get 严守 SSRF 与 429 显式报错。
+    """
+    url = "https://www.cls.cn/v1/roll/get_roll_list"
+    rn = str(max(1, min(int(count), 50)))
+    params: Dict[str, Any] = {
+        "app": "CailianpressWeb",
+        "category": "",
+        "last_time": int(time.time()),
+        "os": "web",
+        "refresh_type": "1",
+        "rn": rn,
+        "sv": "8.4.6",
+    }
+    params["sign"] = hashlib.md5(
+        hashlib.sha1(urlencode(params).encode("utf-8")).hexdigest().encode("utf-8")
+    ).hexdigest()
+    resp = _safe_http_get(
+        url,
+        params=params,
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.cls.cn/telegraph"},
+        timeout=timeout,
+    )
+    payload = resp.json()
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("data"), dict)
+        or "roll_data" not in payload["data"]
+    ):
+        raise IntelligenceFetchError(
+            f"财联社 7x24 返回契约异常: {sanitize_diagnostic_text(str(payload)[:160])}"
+        )
+    roll_data = payload["data"].get("roll_data") or []
+    items: List[Dict[str, Any]] = []
+    for entry in roll_data:
+        if not isinstance(entry, dict):
+            continue
+        pub_time = ""
+        ctime = entry.get("ctime")
+        if ctime is not None and str(ctime).strip() != "":
+            try:
+                dt_obj = datetime.datetime.fromtimestamp(float(ctime), tz=_SHANGHAI_TZ)
+                pub_time = dt_obj.strftime("%Y-%m-%d %H:%M:%S")
+            except (TypeError, ValueError, OSError):
+                pub_time = ""
+        brief = str(entry.get("brief") or "").strip()
+        title = str(entry.get("title") or "").strip() or brief[:60]
+        content = str(entry.get("content") or brief or title).strip()
+        item_id = entry.get("id")
+        share_url = str(entry.get("shareurl") or "").strip()
+        if not share_url:
+            share_url = f"https://www.cls.cn/detail/{item_id}" if item_id else "https://www.cls.cn/telegraph"
+        items.append({
+            "code": "",
+            "title": title,
+            "content": content,
+            "publish_time": pub_time,
+            "source": "cls.cn",
+            "url": share_url,
+            "related_codes": _normalize_cls_related_codes(entry.get("stock_list")),
+        })
+    return items
+
+
 def fetch_cls_telegraph(timeout: float = 8.0) -> List[Dict[str, Any]]:
     """
-    7x24 快讯拉取兼容入口（财联社旧接口已永久 404，底层已切换至东方财富 7x24 官方快讯接口）。
+    财联社 7x24 电报拉取兼容入口（已恢复直连 v1/roll/get_roll_list）。
     """
-    return fetch_eastmoney_7x24(timeout=timeout)
+    return fetch_cls_7x24(timeout=timeout)
 
 
 def fetch_stock_intelligence_bundle(target_stocks: List[Dict[str, str]], timeout: float = 8.0) -> Dict[str, Any]:
     """
-    对周频候选 Top-15 与在手持仓统一拉取免费中文一手信源，返回含 status/error/items 的三态结果包。
+    对周频候选 Top-15 与在手持仓统一拉取免费中文一手信源（巨潮公告 + 东财 7x24 + 财联社 7x24），
+    返回含 status/error/items/sources_used/market_flashes 的三态结果包。
     """
     codes = [str(s.get("code", "")).split(".")[0].zfill(6) for s in target_stocks if s.get("code")]
     if not codes:
@@ -298,34 +391,60 @@ def fetch_stock_intelligence_bundle(target_stocks: List[Dict[str, str]], timeout
             errors.append(f"同花顺公告备源亦失败: {h_exc}")
             logger.warning(f"[舆情公告容灾] 同花顺公告备源亦失败: {h_exc}")
 
+    # 双快讯源独立抓取：东财 7x24 + 财联社 7x24（单边失败显式记入 errors，另一源继续兜底）
+    raw_flashes: List[Dict[str, Any]] = []
     try:
-        cls_items = fetch_cls_telegraph(timeout=timeout)
+        em_items = fetch_eastmoney_7x24(timeout=timeout)
+        raw_flashes.extend(em_items)
         sources_used.append("eastmoney.com")
-        # 将命中目标代码或简称的电报打上对应 code，并留存全市场快讯快照供透明审计
-        for entry in cls_items:
-            text = f"{entry.get('title', '')} {entry.get('content', '')}"
-            matched_codes: List[str] = []
-            for s in target_stocks:
-                c = str(s.get("code", "")).split(".")[0].zfill(6)
-                n = str(s.get("name", "")).strip()
-                if (c and c in text) or (n and len(n) >= 2 and n in text):
-                    if c not in matched_codes:
-                        matched_codes.append(c)
-                    matched = dict(entry)
-                    matched["code"] = c
-                    all_items.append(matched)
-            if len(market_flashes) < 30:
-                market_flashes.append({
-                    "title": str(entry.get("title", "") or "")[:160],
-                    "content": str(entry.get("content", "") or "")[:240],
-                    "publish_time": str(entry.get("publish_time", "") or ""),
-                    "source": str(entry.get("source", "eastmoney.com") or "eastmoney.com"),
-                    "url": str(entry.get("url", "") or ""),
-                    "matched_codes": matched_codes,
-                })
         any_success = True
     except Exception as exc:
-        errors.append(str(exc))
+        errors.append(f"东财7x24快讯抓取失败: {exc}")
+
+    try:
+        cls_items = fetch_cls_7x24(timeout=timeout)
+        raw_flashes.extend(cls_items)
+        sources_used.append("cls.cn")
+        any_success = True
+    except Exception as exc:
+        errors.append(f"财联社7x24电报抓取失败: {exc}")
+
+    seen_flashes = set()
+    dedup_flashes: List[Dict[str, Any]] = []
+    for entry in raw_flashes:
+        src = str(entry.get("source", "") or "")
+        ttl = str(entry.get("title", "") or "")
+        pt = str(entry.get("publish_time", "") or "")
+        dedup_key = (src, ttl[:80], pt)
+        if dedup_key in seen_flashes:
+            continue
+        seen_flashes.add(dedup_key)
+        dedup_flashes.append(entry)
+
+    dedup_flashes.sort(key=lambda x: str(x.get("publish_time", "") or ""), reverse=True)
+
+    for entry in dedup_flashes:
+        text = f"{entry.get('title', '')} {entry.get('content', '')}"
+        related_codes = set(entry.get("related_codes") or [])
+        matched_codes: List[str] = []
+        for s in target_stocks:
+            c = str(s.get("code", "")).split(".")[0].zfill(6)
+            n = str(s.get("name", "")).strip()
+            if (c and c in related_codes) or (c and c in text) or (n and len(n) >= 2 and n in text):
+                if c not in matched_codes:
+                    matched_codes.append(c)
+                matched = dict(entry)
+                matched["code"] = c
+                all_items.append(matched)
+        if len(market_flashes) < 50:
+            market_flashes.append({
+                "title": str(entry.get("title", "") or "")[:160],
+                "content": str(entry.get("content", "") or "")[:240],
+                "publish_time": str(entry.get("publish_time", "") or ""),
+                "source": str(entry.get("source", "") or ""),
+                "url": str(entry.get("url", "") or ""),
+                "matched_codes": matched_codes,
+            })
 
     if not any_success or (not all_items and errors):
         return {

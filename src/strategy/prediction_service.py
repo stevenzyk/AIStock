@@ -15,7 +15,7 @@ from src.strategy.industry_filter import _industry_key
 from src.strategy.sniper_points import compute_sniper_plan
 from src.factors.alpha158 import compute_alpha_features
 from src.factors.dsa_strategies import compute_strategy_resonance_features, compute_strategy_resonance_tags
-from src.factors.fundamental import merge_fundamental_features
+from src.factors.fundamental import enrich_pit_fundamental_deltas, merge_fundamental_features
 from src.models.lgb_model import QuantLGBModel, cross_sectional_standardize
 
 logger = logging.getLogger(__name__)
@@ -386,6 +386,8 @@ def run_cross_sectional_prediction(
                 if latest_date is not None:
                     eff_str = pd.to_datetime(fin_raw["effective_date"], errors="coerce").dt.strftime("%Y-%m-%d")
                     fin_raw = fin_raw[eff_str <= latest_date]
+            # 必须在 drop_duplicates 之前派生 PIT 边际加速特征，确保云端推理与训练同口径且低内存
+            fin_raw = enrich_pit_fundamental_deltas(fin_raw)
             finance_df = fin_raw.drop_duplicates(subset=["code"], keep="last").reset_index(drop=True)
             del fin_raw
             for fin_col in ["debt_to_assets", "goodwill_to_net_assets", "cashflow_to_assets", "roe", "net_profit_growth"]:

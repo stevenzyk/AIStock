@@ -142,65 +142,176 @@ class QuantLGBModel:
         y: pd.Series,
         dates: pd.Series,
         purge_days: int = 5,
+        embargo_days: int = 2,
+        n_splits: int = 4,
         train_ratio: float = 0.8,
         num_boost_round: int = 200,
         early_stopping_rounds: int = 50,
     ) -> Dict[str, Any]:
         """
-        带 Purge 隔离带 (5 个交易日，防止 5 日标签边界重叠) 的时序 Walk-Forward 训练与样本外 IC 验证。
+        带 Purge + Embargo 隔离带的扩展窗多折时序 Walk-Forward 训练与样本外 IC/ICIR 验证。
+        - len(unique_dates) < 10: 退化保底训练，返回零指标
+        - 10 <= len(unique_dates) < 60 或 n_splits <= 1: 单折 80/20 切分（兼容小样本单测）
+        - len(unique_dates) >= 60 且 n_splits > 1: 前 40% 作为最小训练窗，后 60% 均分为 n_splits 个连续验证折，
+          每折训练集与验证集之间严格隔离 purge_days + embargo_days 个交易日，并以各折 best_iteration 中位数重训全样本。
         """
-        unique_dates = sorted(pd.Series(dates).dropna().unique())
+        purge_d = max(0, int(purge_days))
+        embargo_d = max(0, int(embargo_days))
+        gap_d = purge_d + embargo_d
+
+        dates_arr = pd.Series(dates).to_numpy()
+        valid_date_mask = ~pd.isna(dates_arr)
+        unique_dates = sorted(pd.unique(dates_arr[valid_date_mask]).tolist())
         if len(unique_dates) < 10:
             self.train(X, y, num_boost_round=min(100, num_boost_round))
-            return {"oos_samples": 0, "oos_ic": 0.0, "oos_rank_ic": 0.0, "oos_rmse": 0.0}
+            return {
+                "oos_samples": 0,
+                "oos_ic": 0.0,
+                "oos_rank_ic": 0.0,
+                "oos_rank_icir": 0.0,
+                "oos_rmse": 0.0,
+                "oos_fold_positive_ratio": 0.0,
+                "fold_metrics": [],
+                "n_splits_used": 0,
+                "purge_days": purge_d,
+                "embargo_days": embargo_d,
+            }
 
-        split_idx = max(4, int(len(unique_dates) * train_ratio))
-        train_end_idx = max(2, split_idx - purge_days)
-        train_dates = set(unique_dates[:train_end_idx])
-        valid_dates = set(unique_dates[split_idx:])
+        splits: List[tuple[int, int, int]] = []
+        n_dates = len(unique_dates)
+        if n_dates < 60 or int(n_splits) <= 1:
+            split_idx = max(4, int(n_dates * train_ratio))
+            train_end_idx = split_idx - gap_d
+            if train_end_idx < 2:
+                train_end_idx = max(2, split_idx - purge_d)
+            splits.append((train_end_idx, split_idx, n_dates))
+        else:
+            base_train_end = max(10, int(n_dates * 0.4))
+            val_chunks = np.array_split(np.arange(base_train_end, n_dates), int(n_splits))
+            for chunk in val_chunks:
+                if len(chunk) == 0:
+                    continue
+                val_start_idx = int(chunk[0])
+                val_end_idx = int(chunk[-1]) + 1
+                train_end_idx = val_start_idx - gap_d
+                if train_end_idx < 10:
+                    continue
+                splits.append((train_end_idx, val_start_idx, val_end_idx))
 
-        train_mask = pd.Series(dates).isin(train_dates).values
-        valid_mask = pd.Series(dates).isin(valid_dates).values
+        all_ics: List[float] = []
+        all_rank_ics: List[float] = []
+        all_sq_errs: List[np.ndarray] = []
+        all_best_iters: List[int] = []
+        fold_metrics: List[Dict[str, Any]] = []
+        total_oos_samples = 0
 
-        X_tr, y_tr = X.loc[train_mask], y.loc[train_mask]
-        X_va, y_va = X.loc[valid_mask], y.loc[valid_mask]
+        for fold_idx, (train_end_idx, val_start_idx, val_end_idx) in enumerate(splits, start=1):
+            tr_dates = unique_dates[:train_end_idx]
+            va_dates = unique_dates[val_start_idx:val_end_idx]
+            train_mask = np.isin(dates_arr, tr_dates)
+            valid_mask = np.isin(dates_arr, va_dates)
 
-        if len(X_va) < 5 or len(X_tr) < 10:
+            X_tr, y_tr = X.loc[train_mask], y.loc[train_mask]
+            X_va, y_va = X.loc[valid_mask], y.loc[valid_mask]
+
+            if len(X_va) < 5 or len(X_tr) < 10:
+                continue
+
+            self.train(
+                X_tr,
+                y_tr,
+                valid_X=X_va,
+                valid_y=y_va,
+                num_boost_round=num_boost_round,
+                early_stopping_rounds=early_stopping_rounds,
+            )
+            preds_va = self.predict(X_va)
+            y_va_vals = y_va.to_numpy(dtype=np.float64)
+            sq_err = (preds_va - y_va_vals) ** 2
+            fold_rmse = float(np.sqrt(np.mean(sq_err)))
+            best_iter_f = int(getattr(self.model, "best_iteration", 0) or self.get_num_trees() or 100)
+
+            eval_df = pd.DataFrame({
+                "date": dates_arr[valid_mask],
+                "pred": preds_va,
+                "target": y_va_vals,
+            })
+            f_ics: List[float] = []
+            f_rank_ics: List[float] = []
+            for _, grp in eval_df.groupby("date", sort=False):
+                if len(grp) >= 3 and grp["pred"].std() > 1e-12 and grp["target"].std() > 1e-12:
+                    ic_val = grp["pred"].corr(grp["target"], method="pearson")
+                    ric_val = grp["pred"].corr(grp["target"], method="spearman")
+                    if pd.notna(ic_val):
+                        f_ics.append(float(ic_val))
+                    if pd.notna(ric_val):
+                        f_rank_ics.append(float(ric_val))
+
+            fold_ic = float(np.nanmean(f_ics)) if f_ics else 0.0
+            fold_ric = float(np.nanmean(f_rank_ics)) if f_rank_ics else 0.0
+            fold_ric_std = float(np.std(f_rank_ics)) if len(f_rank_ics) >= 2 else 0.0
+            fold_ricir = float(fold_ric / fold_ric_std) if fold_ric_std > 1e-12 else 0.0
+
+            fold_metrics.append({
+                "fold": int(fold_idx),
+                "train_start": str(tr_dates[0]),
+                "train_end": str(tr_dates[-1]),
+                "val_start": str(va_dates[0]),
+                "val_end": str(va_dates[-1]),
+                "gap_days": int(val_start_idx - train_end_idx),
+                "train_samples": int(len(X_tr)),
+                "val_samples": int(len(X_va)),
+                "oos_ic": round(fold_ic, 4),
+                "oos_rank_ic": round(fold_ric, 4),
+                "oos_rank_icir": round(fold_ricir, 4),
+                "oos_rmse": round(fold_rmse, 4),
+                "best_iteration": best_iter_f,
+            })
+
+            all_ics.extend(f_ics)
+            all_rank_ics.extend(f_rank_ics)
+            all_sq_errs.append(sq_err)
+            all_best_iters.append(best_iter_f)
+            total_oos_samples += int(len(X_va))
+
+        if not fold_metrics:
             self.train(X, y, num_boost_round=100)
-            return {"oos_samples": 0, "oos_ic": 0.0, "oos_rank_ic": 0.0, "oos_rmse": 0.0}
+            return {
+                "oos_samples": 0,
+                "oos_ic": 0.0,
+                "oos_rank_ic": 0.0,
+                "oos_rank_icir": 0.0,
+                "oos_rmse": 0.0,
+                "oos_fold_positive_ratio": 0.0,
+                "fold_metrics": [],
+                "n_splits_used": 0,
+                "purge_days": purge_d,
+                "embargo_days": embargo_d,
+            }
 
-        self.train(
-            X_tr,
-            y_tr,
-            valid_X=X_va,
-            valid_y=y_va,
-            num_boost_round=num_boost_round,
-            early_stopping_rounds=early_stopping_rounds,
-        )
-        preds_va = self.predict(X_va)
-        oos_rmse = float(np.sqrt(np.mean((preds_va - y_va.values) ** 2)))
+        oos_rmse = float(np.sqrt(np.mean(np.concatenate(all_sq_errs))))
+        oos_ic = float(np.nanmean(all_ics)) if all_ics else 0.0
+        oos_rank_ic = float(np.nanmean(all_rank_ics)) if all_rank_ics else 0.0
+        oos_ric_std = float(np.std(all_rank_ics)) if len(all_rank_ics) >= 2 else 0.0
+        oos_rank_icir = float(oos_rank_ic / oos_ric_std) if oos_ric_std > 1e-12 else 0.0
+        pos_folds = sum(1 for fm in fold_metrics if fm["oos_rank_ic"] > 0.0)
+        oos_fold_pos_ratio = float(pos_folds / len(fold_metrics))
 
-        eval_df = pd.DataFrame({
-            "date": pd.Series(dates).loc[valid_mask].values,
-            "pred": preds_va,
-            "target": y_va.values,
-        })
-        ics: List[float] = []
-        rank_ics: List[float] = []
-        for _, grp in eval_df.groupby("date"):
-            if len(grp) >= 3 and grp["pred"].std() > 1e-12 and grp["target"].std() > 1e-12:
-                ics.append(float(grp["pred"].corr(grp["target"], method="pearson")))
-                rank_ics.append(float(grp["pred"].corr(grp["target"], method="spearman")))
-
-        # 用全量非近期 purge 样本或全量数据做最终模型权重落盘前保底（若验证集早停树数较少则用最佳轮数重训全样本）
-        best_iter = getattr(self.model, "best_iteration", 0) or 100
-        self.train(X, y, num_boost_round=max(20, min(int(best_iter), 100)))
+        # 使用所有有效折 best_iteration 的中位数重训全样本，抑制单一周期早停过拟合
+        median_iter = int(np.median(all_best_iters)) if all_best_iters else 100
+        self.train(X, y, num_boost_round=max(20, min(median_iter, 100)))
 
         return {
-            "oos_samples": int(len(X_va)),
-            "oos_ic": round(float(np.nanmean(ics)) if ics else 0.0, 4),
-            "oos_rank_ic": round(float(np.nanmean(rank_ics)) if rank_ics else 0.0, 4),
+            "oos_samples": int(total_oos_samples),
+            "oos_ic": round(oos_ic, 4),
+            "oos_rank_ic": round(oos_rank_ic, 4),
+            "oos_rank_icir": round(oos_rank_icir, 4),
             "oos_rmse": round(oos_rmse, 4),
+            "oos_fold_positive_ratio": round(oos_fold_pos_ratio, 4),
+            "n_splits_used": int(len(fold_metrics)),
+            "purge_days": purge_d,
+            "embargo_days": embargo_d,
+            "fold_metrics": fold_metrics,
         }
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:

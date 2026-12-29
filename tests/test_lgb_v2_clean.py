@@ -25,7 +25,7 @@ def test_alpha158_v2_dimensionless_features_and_excluded_cols():
     feat = compute_alpha_features(df)
     for col in ("macd_hist_pct", "consolidation_rel_20d", "turn_ma5", "turn_ratio_20d"):
         assert col in feat.columns
-    for ex_col in ("close_ma5", "vol_ma5", "macd_hist", "consolidation_days_20d"):
+    for ex_col in ("close_ma5", "vol_ma5", "macd_hist", "consolidation_days_20d", "days_since_filing"):
         assert ex_col in MODEL_EXCLUDED_RAW_SCALE_COLS
     # 因果性：首行必须保持 NaN
     assert pd.isna(feat["macd_hist_pct"].iloc[0])
@@ -122,3 +122,132 @@ def test_prediction_service_outputs_admitted_rank(tmp_path):
     assert by_code["600000"]["admitted_rank"] in (1, 2)
     assert by_code["688001"]["admitted_rank"] is None
     assert by_code["300001"]["admitted_rank"] is None
+
+
+def test_alpha158_v3_overnight_cpv_no_lookahead():
+    rng = np.random.default_rng(123)
+    dates = pd.date_range("2026-01-01", periods=45, freq="B").strftime("%Y-%m-%d")
+    rows = []
+    for code, base in [("600690", 20.0), ("000001", 10.0)]:
+        prev = base
+        for _ in dates:
+            op = prev * (1.0 + rng.normal(0.001, 0.01))
+            cl = op * (1.0 + rng.normal(0.0005, 0.015))
+            hi = max(op, cl) * 1.01
+            lo = min(op, cl) * 0.99
+            vol = float(100000.0 * (1.0 + abs(rng.normal(0.0, 0.5))))
+            rows.append({
+                "code": code,
+                "date": _,
+                "open": op,
+                "high": hi,
+                "low": lo,
+                "close": cl,
+                "volume": vol,
+                "amount": cl * vol,
+            })
+            prev = cl
+    df = pd.DataFrame(rows)
+    feat = compute_alpha_features(df)
+
+    new_cols = (
+        "overnight_ret_5d",
+        "intraday_ret_5d",
+        "overnight_ret_20d",
+        "intraday_ret_20d",
+        "overnight_minus_intraday_20d",
+        "cpv_corr_20d",
+    )
+    for col in new_cols:
+        assert col in feat.columns
+        # 严格因果：两只股票的首行均必须为 NaN
+        assert pd.isna(feat[col].iloc[0])
+        assert pd.isna(feat[col].iloc[45])
+
+    # 手工校验第 1 只股票末行 cpv_corr_20d 与 t-20..t-1 窗的相关系数一致
+    s0 = df.iloc[:45].copy().reset_index(drop=True)
+    ret_1d_s0 = s0["close"].pct_change()
+    lvol_s0 = np.log1p(s0["volume"])
+    manual_corr = float(ret_1d_s0.iloc[24:44].corr(lvol_s0.iloc[24:44]))
+    assert np.isclose(float(feat["cpv_corr_20d"].iloc[44]), manual_corr, atol=1e-6)
+
+    # 手工校验 overnight_minus_intraday_20d 严格等于差值
+    diff_chk = feat["overnight_ret_20d"].iloc[44] - feat["intraday_ret_20d"].iloc[44]
+    assert np.isclose(float(feat["overnight_minus_intraday_20d"].iloc[44]), float(diff_chk), atol=1e-6)
+
+
+def test_train_walk_forward_multifold_purged_embargo():
+    rng = np.random.default_rng(99)
+    dates_list = pd.date_range("2026-01-02", periods=90, freq="B").strftime("%Y-%m-%d").tolist()
+    date_to_idx = {d: i for i, d in enumerate(dates_list)}
+    rows = []
+    for d in dates_list:
+        for k in range(12):
+            f1 = float(rng.normal())
+            f2 = float(rng.normal())
+            y = 0.02 * f1 - 0.01 * f2 + float(rng.normal(0.0, 0.01))
+            rows.append((d, f1, f2, y))
+    df_syn = pd.DataFrame(rows, columns=["date", "f1", "f2", "y"])
+    m = QuantLGBModel(objective="huber", huber_alpha=0.9, min_child_samples=10)
+    metrics = m.train_walk_forward(
+        df_syn[["f1", "f2"]],
+        df_syn["y"],
+        df_syn["date"],
+        purge_days=5,
+        embargo_days=2,
+        n_splits=4,
+        num_boost_round=40,
+        early_stopping_rounds=15,
+    )
+    assert metrics["n_splits_used"] == 4
+    assert len(metrics["fold_metrics"]) == 4
+    assert metrics["oos_samples"] > 0
+    assert metrics["oos_rank_ic"] > 0.3
+    assert metrics["oos_rank_icir"] > 0.5
+    assert metrics["oos_fold_positive_ratio"] == 1.0
+    for fm in metrics["fold_metrics"]:
+        gap = date_to_idx[fm["val_start"]] - date_to_idx[fm["train_end"]] - 1
+        assert gap >= 7, f"预期严格隔离 >= purge(5)+embargo(2)=7 天，实际 gap={gap}"
+        assert fm["gap_days"] >= 7
+
+
+def test_build_forward_target_industry_neutralization():
+    dates = pd.date_range("2026-01-05", periods=15, freq="B").strftime("%Y-%m-%d")
+    rows = []
+    # 银行(4只) 未来 5 日整体涨 +10%，医药(4只) 整体跌 -10%，小行业电子(2只) 涨 +20% 应回退全市场中位数
+    spec = [
+        ("600001", "银行", 0.02),
+        ("600002", "银行", 0.02),
+        ("600003", "银行", 0.02),
+        ("600004", "银行", 0.02),
+        ("000001", "医药生物", -0.02),
+        ("000002", "医药生物", -0.02),
+        ("000003", "医药生物", -0.02),
+        ("000004", "医药生物", -0.02),
+        ("300001", "电子", 0.04),
+        ("300002", "电子", 0.04),
+    ]
+    for code, ind, drift in spec:
+        px = 10.0
+        for d in dates:
+            rows.append({
+                "code": code,
+                "name": f"股_{code}",
+                "industry": ind,
+                "date": d,
+                "open": px,
+                "close": px * (1.0 + drift),
+                "volume": 100000.0,
+                "amount": px * 100000.0,
+            })
+            px = px * (1.0 + drift)
+    df = pd.DataFrame(rows)
+    y_neut = build_forward_target(df, horizon=5, neutralize_size=False, neutralize_industry=True)
+    d5_mask = df["date"] == dates[5]
+    sub = df.loc[d5_mask].copy()
+    sub["y"] = y_neut.loc[d5_mask].values
+    # 大行业 (count>=3) 中位数应被归零
+    assert abs(float(sub.loc[sub["industry"] == "银行", "y"].median())) < 1e-6
+    assert abs(float(sub.loc[sub["industry"] == "医药生物", "y"].median())) < 1e-6
+    # 小行业 (count=2<3) 回退全市场中位数（全市场中位数接近银行/医药之间，因此电子超额显著为正）
+    assert float(sub.loc[sub["industry"] == "电子", "y"].median()) > 0.05

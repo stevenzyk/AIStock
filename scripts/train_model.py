@@ -43,12 +43,17 @@ def _neutralize_series_by_size_ols(target: pd.Series, size_proxy: pd.Series, dat
     return resid.where(valid & var.notna() & (var > 1e-12), out)
 
 
-def build_forward_target(df: pd.DataFrame, horizon: int = 5, neutralize_size: bool = False) -> pd.Series:
+def build_forward_target(
+    df: pd.DataFrame,
+    horizon: int = 5,
+    neutralize_size: bool = False,
+    neutralize_industry: bool = False,
+) -> pd.Series:
     """
     构建严格可执行的未来收益率目标（T+1 日开盘买入 -> T+5 日收盘卖出）：
     - 在 groupby("code") 内执行 shift(-1) / shift(-horizon)，严禁跨股票泄漏
     - 剔除 T+1 一字涨停（含 ST 5%、主板 10%、创/科 20%）或停牌无法买入的样本
-    - 按日期做截面中位数超额收益居中并执行 5*MAD 去极值；可选规模中性化 (log1p 20日均成交额 OLS 残差)
+    - 按日期做截面中位数超额收益居中并执行 5*MAD 去极值；可选规模中性化 / 申万行业中性化 (行业有效样本 < 3 时回退全市场中位数)
     """
     work = df.copy()
     work["_code"] = work["code"].astype(str).str.split(".").str[0].str.zfill(6)
@@ -74,10 +79,17 @@ def build_forward_target(df: pd.DataFrame, horizon: int = 5, neutralize_size: bo
     raw_ret = (close_th / open_t1) - 1.0
     raw_ret = raw_ret.where(buyable, np.nan)
 
-    # 截面减去当日中位数（超额收益）并去极值
+    # 截面减去当日中位数（可选按申万行业中性化，小行业 < 3 只样本平滑回退全市场中位数）并去极值
     work["_ret"] = raw_ret
-    med_by_day = work.groupby("date")["_ret"].transform("median")
-    excess = work["_ret"] - med_by_day
+    med_by_day = work.groupby("date", sort=False)["_ret"].transform("median")
+    if neutralize_industry and "industry" in work.columns:
+        ind_g = work.groupby(["date", "industry"], sort=False)["_ret"]
+        ind_med = ind_g.transform("median")
+        ind_cnt = ind_g.transform("count")
+        base_med = ind_med.where(ind_cnt >= 3, med_by_day)
+        excess = work["_ret"] - base_med
+    else:
+        excess = work["_ret"] - med_by_day
 
     if neutralize_size:
         amt20 = amt_col.groupby(work["_code"], sort=False).rolling(20, min_periods=5).mean().droplevel(0)
@@ -135,6 +147,7 @@ def train_pipeline(
     clean_features: bool = True,
     filter_tradable_universe: bool = True,
     neutralize_size: bool = False,
+    neutralize_industry: bool = False,
     huber_alpha: float = 0.9,
 ) -> QuantLGBModel:
     """
@@ -220,7 +233,12 @@ def train_pipeline(
     # 3. 构造严格可执行的 T+1 开盘 -> T+5 收盘 超额收益标签（转 float32 并及时释放中间面板防高内存峰值）
     import gc
 
-    target = build_forward_target(df, horizon=5, neutralize_size=neutralize_size)
+    target = build_forward_target(
+        df,
+        horizon=5,
+        neutralize_size=neutralize_size,
+        neutralize_industry=neutralize_industry,
+    )
     valid_mask = target.notna().values
 
     # 大样本训练池过滤掉实盘禁买的 ST/科创板/北交所/停牌股（小样本单测自动跳过）
@@ -272,7 +290,9 @@ def train_pipeline(
 
     logger.info(
         f"🎉 LightGBM Huber 模型训练完成 ({t_elapsed}s) | 树数: {num_trees} | "
-        f"样本外 RankIC: {wf_metrics['oos_rank_ic']} | OOS RMSE: {wf_metrics['oos_rmse']}"
+        f"样本外 RankIC: {wf_metrics['oos_rank_ic']} | RankICIR: {wf_metrics.get('oos_rank_icir', 0.0)} | "
+        f"正折率: {wf_metrics.get('oos_fold_positive_ratio', 0.0):.0%} ({wf_metrics.get('n_splits_used', 0)}折) | "
+        f"OOS RMSE: {wf_metrics['oos_rmse']}"
     )
 
     model.summary = {
@@ -282,6 +302,7 @@ def train_pipeline(
         "clean_features": bool(clean_features),
         "filter_tradable_universe": bool(filter_tradable_universe),
         "neutralize_size": bool(neutralize_size),
+        "neutralize_industry": bool(neutralize_industry),
         "sample_count": int(len(X)),
         "feature_count": int(X.shape[1]),
         "feature_names": list(X.columns),
@@ -291,7 +312,13 @@ def train_pipeline(
         "oos_samples": wf_metrics["oos_samples"],
         "oos_ic": wf_metrics["oos_ic"],
         "oos_rank_ic": wf_metrics["oos_rank_ic"],
+        "oos_rank_icir": wf_metrics.get("oos_rank_icir", 0.0),
         "oos_rmse": wf_metrics["oos_rmse"],
+        "oos_fold_positive_ratio": wf_metrics.get("oos_fold_positive_ratio", 0.0),
+        "n_splits_used": wf_metrics.get("n_splits_used", 0),
+        "purge_days": wf_metrics.get("purge_days", 5),
+        "embargo_days": wf_metrics.get("embargo_days", 2),
+        "fold_metrics": wf_metrics.get("fold_metrics", []),
         "model_path": output_path,
         "model_size_kb": file_size_kb,
         "trained_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

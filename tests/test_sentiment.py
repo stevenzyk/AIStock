@@ -231,3 +231,89 @@ def test_cninfo_orgid_and_seccode_anti_contamination_and_evidence_links(monkeypa
     assert "cninfo.com.cn" in body
 
 
+def test_cls_7x24_parsing_and_sign_and_429(monkeypatch):
+    import pytest
+    from src.risk.intelligence_client import fetch_cls_7x24, IntelligenceFetchError
+
+    captured = {}
+
+    class _RespClsOK:
+        status_code = 200
+        def json(self):
+            return {
+                "errno": 0,
+                "data": {
+                    "roll_data": [
+                        {
+                            "id": 2575505,
+                            "title": "某上市公司公告收到监管警示函",
+                            "brief": "财联社电报摘要内容",
+                            "content": "完整正文内容涉及 sh600519",
+                            "ctime": 1798523096,
+                            "shareurl": "https://api3.cls.cn/share/article/2575505?os=web&sv=8.4.6&app=CailianpressWeb",
+                            "stock_list": [{"StockID": "sh600519"}, {"code": "000001.SZ"}],
+                        }
+                    ]
+                },
+            }
+
+    def _fake_get(url, params=None, headers=None, timeout=8.0, allow_redirects=False):
+        captured["url"] = url
+        captured["params"] = params
+        return _RespClsOK()
+
+    monkeypatch.setattr("src.risk.intelligence_client.requests.get", _fake_get)
+    items = fetch_cls_7x24(timeout=5.0, count=10)
+    assert captured["url"] == "https://www.cls.cn/v1/roll/get_roll_list"
+    assert "sign" in captured["params"] and len(captured["params"]["sign"]) == 32
+    assert captured["params"]["rn"] == "10"
+    assert len(items) == 1
+    assert items[0]["source"] == "cls.cn"
+    assert items[0]["url"].startswith("https://api3.cls.cn/share/article/2575505")
+    assert items[0]["related_codes"] == ["600519", "000001"]
+    assert len(items[0]["publish_time"]) == 19
+
+    class _Resp429:
+        status_code = 429
+        text = "Too Many Requests"
+
+    monkeypatch.setattr("src.risk.intelligence_client.requests.get", lambda *a, **kw: _Resp429())
+    with pytest.raises(IntelligenceFetchError, match="429"):
+        fetch_cls_7x24()
+
+
+def test_intelligence_bundle_dual_fastnews_partial_failure_visible(monkeypatch):
+    from src.risk.intelligence_client import fetch_stock_intelligence_bundle, IntelligenceFetchError
+
+    monkeypatch.setattr("src.risk.intelligence_client.fetch_cninfo_announcements", lambda codes, timeout=8.0: [])
+
+    def _em_429(timeout=8.0):
+        raise IntelligenceFetchError("东财触发 HTTP 429 限流")
+
+    monkeypatch.setattr("src.risk.intelligence_client.fetch_eastmoney_7x24", _em_429)
+    monkeypatch.setattr(
+        "src.risk.intelligence_client.fetch_cls_7x24",
+        lambda timeout=8.0: [
+            {
+                "code": "",
+                "title": "监管部门对相关企业出具警示函",
+                "content": "涉及相关板块",
+                "publish_time": "2026-12-29 12:30:00",
+                "source": "cls.cn",
+                "url": "https://api3.cls.cn/share/article/1001",
+                "related_codes": ["600519"],
+            }
+        ],
+    )
+
+    bundle = fetch_stock_intelligence_bundle([{"code": "600519", "name": "贵州茅台"}])
+    assert bundle["status"] == "AVAILABLE"
+    assert "cls.cn" in bundle["sources_used"]
+    assert "eastmoney.com" not in bundle["sources_used"]
+    assert any("429" in e for e in bundle["errors"]), f"东财 429 错误必须显式透传: {bundle['errors']}"
+    assert len(bundle["items"]) == 1
+    assert bundle["items"][0]["code"] == "600519"
+    assert bundle["items"][0]["source"] == "cls.cn"
+    assert len(bundle["market_flashes"]) == 1
+
+

@@ -2,7 +2,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-FUNDAMENTAL_COLS = [
+FUNDAMENTAL_STATIC_COLS = [
     "roe",
     "net_profit_growth",
     "debt_to_assets",
@@ -11,6 +11,82 @@ FUNDAMENTAL_COLS = [
     "ocf_to_np",
     "rev_np_gap",
 ]
+
+FUNDAMENTAL_DYNAMIC_COLS = [
+    "roe_qoq_change",
+    "net_profit_growth_accel",
+    "days_since_filing",
+]
+
+FUNDAMENTAL_COLS = FUNDAMENTAL_STATIC_COLS + FUNDAMENTAL_DYNAMIC_COLS
+
+
+def enrich_pit_fundamental_deltas(finance_df: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """
+    基于 PIT 披露序列按 ["code", "effective_date"] 组内派生财报边际加速特征：
+    - roe_qoq_change: 相邻已披露财报 ROE 差值
+    - net_profit_growth_accel: 相邻已披露财报净利润增速差值 (SUE Proxy)
+    严格无未来函数（仅向后 diff(1)）；同日重复记录取 keep="last" 避免虚假零差值；
+    缺失值或单期截面保持 np.nan（严禁 fillna(0.0)）。
+    """
+    if finance_df is None or finance_df.empty:
+        out = finance_df.copy() if finance_df is not None else pd.DataFrame()
+        for col in ("roe_qoq_change", "net_profit_growth_accel"):
+            if col not in out.columns:
+                out[col] = np.nan
+        return out
+
+    fin = finance_df.copy()
+    fin["_code"] = fin["code"].astype(str).str.split(".").str[0].str.zfill(6)
+
+    delta_pairs = [
+        ("roe", "roe_qoq_change"),
+        ("net_profit_growth", "net_profit_growth_accel"),
+    ]
+    need_pairs = [
+        (src_col, dst_col)
+        for src_col, dst_col in delta_pairs
+        if src_col in fin.columns and (dst_col not in fin.columns or fin[dst_col].isna().all())
+    ]
+
+    for _, dst_col in delta_pairs:
+        if dst_col not in fin.columns:
+            fin[dst_col] = np.nan
+
+    if not need_pairs or "effective_date" not in fin.columns:
+        return fin.drop(columns=["_code"], errors="ignore")
+
+    fin["_eff_dt"] = pd.to_datetime(fin["effective_date"], errors="coerce")
+    dedup = (
+        fin.dropna(subset=["_code", "_eff_dt"])
+        .sort_values(["_code", "_eff_dt"])
+        .drop_duplicates(subset=["_code", "_eff_dt"], keep="last")
+        .copy()
+    )
+    if dedup.empty:
+        return fin.drop(columns=["_code", "_eff_dt"], errors="ignore")
+
+    derived_cols = ["_code", "_eff_dt"]
+    for src_col, dst_col in need_pairs:
+        s_num = pd.to_numeric(dedup[src_col], errors="coerce")
+        dedup[dst_col] = s_num.groupby(dedup["_code"], sort=False).diff(1)
+        derived_cols.append(dst_col)
+
+    drop_old = [dst_col for _, dst_col in need_pairs]
+    fin_base = fin.drop(columns=drop_old, errors="ignore")
+    fin_base["_orig_pos"] = np.arange(len(fin_base))
+    merged = pd.merge(
+        fin_base,
+        dedup[derived_cols],
+        on=["_code", "_eff_dt"],
+        how="left",
+    )
+    merged = merged.sort_values("_orig_pos").drop(columns=["_orig_pos", "_code", "_eff_dt"], errors="ignore")
+    merged.index = finance_df.index
+    for col in ("roe_qoq_change", "net_profit_growth_accel"):
+        if col not in merged.columns:
+            merged[col] = np.nan
+    return merged
 
 
 def merge_fundamental_features(
@@ -21,6 +97,7 @@ def merge_fundamental_features(
     通达信专业财务质量特征 Point-in-Time (PIT) 融合模块:
     - 当 finance_df 包含 effective_date 且 price_df 包含 date 时，严格采用 pd.merge_asof(..., direction='backward')，
       确保 t 日样本仅能看到 effective_date <= t 的已披露财报，彻底消灭财务未来函数。
+    - 融合前自动派生 roe_qoq_change / net_profit_growth_accel，并在对齐后派生 days_since_filing (log1p 截断至 365 天)。
     - 缺失值保持 np.nan 供 LightGBM 原生缺失分支处理（严禁 fillna(0.0) 伪造零指标）。
     """
     feat = price_df.copy()
@@ -30,14 +107,17 @@ def merge_fundamental_features(
                 feat[col] = np.nan
         return feat
 
-    fin = finance_df.copy()
+    fin = enrich_pit_fundamental_deltas(finance_df)
     fin["code"] = fin["code"].astype(str).str.split(".").str[0].str.zfill(6)
-    avail_fin_cols = [c for c in FUNDAMENTAL_COLS if c in fin.columns]
+    avail_fin_cols = [c for c in FUNDAMENTAL_COLS if c in fin.columns and c != "days_since_filing"]
 
     if "effective_date" in fin.columns and "date" in feat.columns:
-        feat["_orig_order"] = np.arange(len(feat))
-        feat["_merge_code"] = feat["code"].astype(str).str.split(".").str[0].str.zfill(6)
-        feat["_merge_dt"] = pd.to_datetime(feat["date"], errors="coerce")
+        # 仅构造 3 列轻量键表执行 merge_asof/concat/sort_values，避免对 50+ 列 × 数百万行整表做多份副本导致 OOM
+        key_df = pd.DataFrame({
+            "_orig_order": np.arange(len(feat)),
+            "_merge_code": feat["code"].astype(str).str.split(".").str[0].str.zfill(6).reset_index(drop=True),
+            "_merge_dt": pd.to_datetime(feat["date"], errors="coerce").reset_index(drop=True),
+        })
 
         fin_sub = fin[["code", "effective_date"] + avail_fin_cols].copy()
         fin_sub = fin_sub.rename(columns={"code": "_merge_code"})
@@ -48,38 +128,60 @@ def merge_fundamental_features(
             .drop_duplicates(subset=["_merge_code", "_eff_dt"], keep="last")
         )
 
-        valid_dt_mask = feat["_merge_dt"].notna()
-        feat_valid = feat[valid_dt_mask].sort_values(["_merge_dt", "_merge_code"])
-        feat_invalid = feat[~valid_dt_mask].copy()
-        for col in avail_fin_cols:
-            feat_invalid[col] = np.nan
+        valid_dt_mask = key_df["_merge_dt"].notna()
+        key_valid = key_df.loc[valid_dt_mask].sort_values(["_merge_dt", "_merge_code"])
+        key_invalid = key_df.loc[~valid_dt_mask].copy()
+        for col in avail_fin_cols + ["days_since_filing"]:
+            key_invalid[col] = np.nan
 
         merged_valid = pd.merge_asof(
-            feat_valid,
+            key_valid,
             fin_sub[["_merge_code", "_eff_dt"] + avail_fin_cols],
             left_on="_merge_dt",
             right_on="_eff_dt",
             by="_merge_code",
             direction="backward",
         )
-        combined = pd.concat([merged_valid, feat_invalid], ignore_index=True)
-        combined = combined.sort_values("_orig_order").drop(
-            columns=["_orig_order", "_merge_code", "_merge_dt", "_eff_dt"], errors="ignore"
+        delta_days = (merged_valid["_merge_dt"] - merged_valid["_eff_dt"]).dt.days
+        merged_valid["days_since_filing"] = np.log1p(delta_days.clip(lower=0, upper=365)).where(
+            delta_days.notna(), np.nan
         )
-        combined.index = price_df.index
-        for col in FUNDAMENTAL_COLS:
-            if col not in combined.columns:
-                combined[col] = np.nan
-        return combined
 
-    # 单期截面兼容模式
-    fin_latest = fin.drop_duplicates(subset=["code"], keep="last")
-    feat["_merge_code"] = feat["code"].astype(str).str.split(".").str[0].str.zfill(6)
+        combined_fin = pd.concat([merged_valid, key_invalid], ignore_index=True)
+        combined_fin = combined_fin.sort_values("_orig_order")
+        for col in avail_fin_cols + ["days_since_filing"]:
+            feat[col] = combined_fin[col].to_numpy()
+        feat.index = price_df.index
+        for col in FUNDAMENTAL_COLS:
+            if col not in feat.columns:
+                feat[col] = np.nan
+        return feat
+
+    # 单期截面兼容模式（同样仅用轻量键表 merge，避免整表复制）
+    fin_latest = fin.drop_duplicates(subset=["code"], keep="last").copy()
+    key_df = pd.DataFrame({
+        "_merge_code": feat["code"].astype(str).str.split(".").str[0].str.zfill(6).reset_index(drop=True),
+    })
+    has_eff_and_date = "effective_date" in fin_latest.columns and "date" in feat.columns
+    if has_eff_and_date:
+        key_df["_feat_dt_tmp"] = pd.to_datetime(feat["date"], errors="coerce").reset_index(drop=True)
     fin_latest = fin_latest.rename(columns={"code": "_merge_code"})
-    merged = pd.merge(feat, fin_latest[["_merge_code"] + avail_fin_cols], on="_merge_code", how="left")
-    merged = merged.drop(columns=["_merge_code"], errors="ignore")
-    merged.index = price_df.index
+    merge_cols = ["_merge_code"] + avail_fin_cols
+    if has_eff_and_date:
+        fin_latest["_eff_dt_tmp"] = pd.to_datetime(fin_latest["effective_date"], errors="coerce")
+        merge_cols.append("_eff_dt_tmp")
+    merged_keys = pd.merge(key_df, fin_latest[merge_cols], on="_merge_code", how="left")
+    for col in avail_fin_cols:
+        feat[col] = merged_keys[col].to_numpy()
+    if has_eff_and_date:
+        delta_days = (merged_keys["_feat_dt_tmp"] - merged_keys["_eff_dt_tmp"]).dt.days
+        feat["days_since_filing"] = np.log1p(delta_days.clip(lower=0, upper=365)).where(
+            delta_days.notna() & (delta_days >= 0), np.nan
+        ).to_numpy()
+    else:
+        feat["days_since_filing"] = np.nan
+    feat.index = price_df.index
     for col in FUNDAMENTAL_COLS:
-        if col not in merged.columns:
-            merged[col] = np.nan
-    return merged
+        if col not in feat.columns:
+            feat[col] = np.nan
+    return feat

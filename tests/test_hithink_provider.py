@@ -200,7 +200,8 @@ def test_hithink_announcements_fallback_in_intelligence_bundle(monkeypatch):
         "src.risk.intelligence_client.fetch_cninfo_announcements",
         lambda codes, timeout=8.0: (_ for _ in ()).throw(RuntimeError("cninfo 429")),
     )
-    monkeypatch.setattr("src.risk.intelligence_client.fetch_cls_telegraph", lambda timeout=8.0: [])
+    monkeypatch.setattr("src.risk.intelligence_client.fetch_eastmoney_7x24", lambda timeout=8.0: [])
+    monkeypatch.setattr("src.risk.intelligence_client.fetch_cls_7x24", lambda timeout=8.0: [])
     monkeypatch.setattr("src.data.hithink_provider.is_hithink_configured", lambda settings=None: True)
     monkeypatch.setattr(
         "src.data.hithink_provider._hithink_get",

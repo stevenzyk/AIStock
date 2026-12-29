@@ -13,6 +13,8 @@ MODEL_EXCLUDED_RAW_SCALE_COLS = (
     "macd_hist",
     "consolidation_days_20d",
     "ocf_to_np",
+    # V3 实证：该列占据 ~28% 分裂增益但拉低全市场 OOS RankIC -0.010（代理财报季日历指纹），默认排除出训练
+    "days_since_filing",
 )
 
 
@@ -203,6 +205,35 @@ def compute_alpha_features(df: pd.DataFrame) -> pd.DataFrame:
         raw["stock_minus_ind_ret_5d"] = raw["ret_5d"] - mkt_med
     else:
         raw["stock_minus_ind_ret_5d"] = raw["ret_5d"] - raw["ret_5d"].median()
+
+    # V3 本土正交特征：昼夜收益拆解 (开源金工 T+1 行为拆分) + 量价相关性 (东吴 CPV 简化版)
+    overnight_1d = (open_p - prev_close) / prev_close.replace(0.0, np.nan)
+    intraday_1d = (close - open_p) / open_p.replace(0.0, np.nan)
+    raw["overnight_ret_5d"] = _group_rolling(overnight_1d, codes, 5, 3, "sum")
+    raw["intraday_ret_5d"] = _group_rolling(intraday_1d, codes, 5, 3, "sum")
+    raw["overnight_ret_20d"] = _group_rolling(overnight_1d, codes, 20, 10, "sum")
+    raw["intraday_ret_20d"] = _group_rolling(intraday_1d, codes, 20, 10, "sum")
+    raw["overnight_minus_intraday_20d"] = raw["overnight_ret_20d"] - raw["intraday_ret_20d"]
+
+    x_ret = raw["ret_1d"].astype(np.float64)
+    y_lvol = np.log1p(volume.clip(lower=0.0)).astype(np.float64)
+    xy_ok = x_ret.notna() & y_lvol.notna()
+    x_f = x_ret.where(xy_ok, 0.0)
+    y_f = y_lvol.where(xy_ok, 0.0)
+    cnt_xy = _group_rolling(xy_ok.astype(np.float64), codes, 20, 10, "sum")
+    sum_x = _group_rolling(x_f, codes, 20, 10, "sum")
+    sum_y = _group_rolling(y_f, codes, 20, 10, "sum")
+    sum_xx = _group_rolling(x_f * x_f, codes, 20, 10, "sum")
+    sum_yy = _group_rolling(y_f * y_f, codes, 20, 10, "sum")
+    sum_xy = _group_rolling(x_f * y_f, codes, 20, 10, "sum")
+    cov_num = cnt_xy * sum_xy - sum_x * sum_y
+    var_x = (cnt_xy * sum_xx - sum_x * sum_x).clip(lower=0.0)
+    var_y = (cnt_xy * sum_yy - sum_y * sum_y).clip(lower=0.0)
+    denom = np.sqrt(var_x * var_y)
+    raw["cpv_corr_20d"] = pd.Series(
+        np.where((cnt_xy >= 10.0) & (denom > 1e-12), cov_num / denom, np.nan),
+        index=work.index,
+    ).clip(-1.0, 1.0)
 
     # 统一在 groupby("_code") 内执行 .shift(1) 确保 100% 因果性且绝不跨股票泄漏
     feat_cols = list(raw.columns)

@@ -161,7 +161,10 @@ def validate_panel_health_for_training(
     if bad_cnt > 50 or bad_ratio > 0.0005:
         raise ValueError(f"{tag}面板健康预检失败: 发现坏 OHLC {bad_cnt:,}/{len(df):,} ({bad_ratio:.3%})")
 
-    coll_mask = codes.str.startswith("000") & (close_s > 300.0)
+    amt_s = pd.to_numeric(df["amount"], errors="coerce") if "amount" in df.columns else pd.Series(0.0, index=df.index)
+    # 校准阈值防误报：深市 000661(长春高新) 2021 年真实股价达 482 元(成交额<9B)，000725(京东方A) 成交额达 49B(股价<10元)；
+    # 沪市指数撞码特征为 close > 800 或 (close > 100 且日成交额 > 300 亿元)
+    coll_mask = codes.str.startswith("000") & ((close_s > 800.0) | ((close_s > 100.0) & (amt_s > 3e10)))
     coll_codes = []
     if coll_mask.any():
         vc = codes.loc[coll_mask].value_counts()

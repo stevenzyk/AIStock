@@ -253,7 +253,13 @@ def rebuild_panel_from_hithink(start_date: str = "2021-01-01", force_low_ram: bo
             # 1) 精确回填近期 turn / is_st / name 到重叠的 (code, date)，排除疑似指数撞码脏行避免污染换手率
             clean_meta_mask = ~(
                 existing_recent_meta["code"].str.startswith("000")
-                & (pd.to_numeric(existing_recent_meta["close"], errors="coerce") > 300.0)
+                & (
+                    (pd.to_numeric(existing_recent_meta["close"], errors="coerce") > 800.0)
+                    | (
+                        (pd.to_numeric(existing_recent_meta["close"], errors="coerce") > 100.0)
+                        & (pd.to_numeric(existing_recent_meta["amount"], errors="coerce") > 3e10)
+                    )
+                )
             )
             clean_old_meta = existing_recent_meta.loc[clean_meta_mask]
             fill_cols = [c for c in ("turn", "is_st", "name") if c in clean_old_meta.columns]

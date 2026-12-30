@@ -14,6 +14,7 @@ import numpy as np
 
 from src.config import get_settings
 from src.utils.logger import setup_quant_logger
+from src.data.history_panel import validate_panel_health_for_training
 from src.factors.alpha158 import MODEL_EXCLUDED_RAW_SCALE_COLS, compute_alpha_features
 from src.factors.fundamental import FUNDAMENTAL_COLS, merge_fundamental_features
 from src.models.lgb_model import QuantLGBModel, cross_sectional_standardize
@@ -190,6 +191,11 @@ def train_pipeline(
         )
 
     logger.info(f"📊 载入市场面板 ({data_source_label}): {len(df):,} 行, {df['code'].nunique()} 只标的, {n_dates} 个交易日")
+
+    # 0.0 训前历史面板健康硬闸门（阻断存量指数撞码 / 坏 OHLC / 退化平盘 K 线进入训练）
+    panel_health = validate_panel_health_for_training(df, context="train_pipeline")
+    if panel_health.get("checked"):
+        logger.info(f"🛡️ [面板健康预检] 通过: {panel_health}")
 
     # 0. 若面板缺失申万一级行业列，则左连接 industry_sw.parquet 对齐推理特征 (修复 stock_minus_ind_ret_5d 偏斜)
     sw_path = os.path.join(settings.DATA_DIR, "industry_sw.parquet")

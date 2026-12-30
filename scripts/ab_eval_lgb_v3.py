@@ -38,6 +38,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.train_model import build_forward_target
 from src.config import get_settings
+from src.data.history_panel import validate_panel_health_for_training
 from src.factors.alpha158 import MODEL_EXCLUDED_RAW_SCALE_COLS, compute_alpha_features
 from src.factors.fundamental import FUNDAMENTAL_COLS, merge_fundamental_features
 from src.models.lgb_model import cross_sectional_standardize
@@ -419,6 +420,8 @@ def main() -> None:
     df["code"] = df["code"].astype(str).str.split(".").str[0].str.zfill(6)
     df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
     df = df.dropna(subset=["code", "date", "close"]).sort_values(["code", "date"]).reset_index(drop=True)
+    panel_health = validate_panel_health_for_training(df, context="ab_eval_lgb_v3")
+    print(f"Panel health check passed: {panel_health}", flush=True)
 
     df_sw = pd.read_parquet(sw_path)
     sw_map = (

@@ -11,10 +11,9 @@ description: >-
 在任何量化逻辑或风控改动后，使用本机高内存环境运行可重复的真实回归校验，严禁在 1.7 GB 云主机运行重型测试。
 
 ### 1. 本机运行测试与静态检查
-统一使用本机 C 盘 Python 3.13 与临时测试目录：
+优先使用工作区虚拟环境 `.venv\Scripts\python.exe`（包含 `lightgbm`/`akshare` 等完整依赖；若无则回退 C 盘 Python 3.13 / `python`）：
 ```powershell
-$pyCandidate = Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe"
-$py = if (Test-Path $pyCandidate) { $pyCandidate } else { "python" }
+$py = if (Test-Path ".venv\Scripts\python.exe") { ".venv\Scripts\python.exe" } elseif (Test-Path "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe") { "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe" } else { "python" }
 & $py -m py_compile src/ scripts/
 & $py -m pytest tests/ -q --basetemp="$env:TEMP\aistock_pytest"
 ```
@@ -25,6 +24,14 @@ $py = if (Test-Path $pyCandidate) { $pyCandidate } else { "python" }
 外部数据源真机契约冒烟（改动 `src/risk/intelligence_client.py` 或任何行情/公告抓取接口时必跑，严禁仅靠 Mock 放行）：
 ```powershell
 & $py -c "from src.risk.intelligence_client import fetch_cninfo_announcements; anns = fetch_cninfo_announcements(['600685', '002241']); assert anns and all(a['code'] in ('600685','002241') and 'stockCode='+a['code'] in a['url'] for a in anns); print('CNINFO_CONTRACT_OK', len(anns))"
+```
+行情面板按年份物理完整性与防撞码巡检（改动行情采集/面板脚本或重训前必跑）：
+```powershell
+& $py -c "import pyarrow.parquet as pq, pandas as pd; pf=pq.ParquetFile('data/kline_panel.parquet'); yt={}; yc={}; yb={}; yf={}; [None for b in pf.iter_batches(batch_size=300000, columns=['code','date','open','high','low','close','volume','amount']) for c in [b.to_pandas().assign(code=lambda d: d['code'].astype(str).str.split('.').str[0].str.zfill(6), yr=lambda d: pd.to_datetime(d['date'], errors='coerce').dt.year)] for _ in [( [yt.__setitem__(int(y), yt.get(int(y),0)+int(n)) for y,n in c['yr'].value_counts().items() if pd.notna(y)], [yc.__setitem__(int(y), yc.get(int(y),0)+int(n)) for y,n in c.loc[c['code'].str.startswith('000') & ((pd.to_numeric(c['close'],errors='coerce')>300)|(pd.to_numeric(c['amount'],errors='coerce')>2e10)), 'yr'].value_counts().items() if pd.notna(y)], [yb.__setitem__(int(y), yb.get(int(y),0)+int(n)) for y,n in c.loc[(pd.to_numeric(c['low'],errors='coerce')<=0)|(pd.to_numeric(c['open'],errors='coerce')<=0)|(pd.to_numeric(c['low'],errors='coerce')>pd.to_numeric(c['close'],errors='coerce')+1e-4)|(pd.to_numeric(c['high'],errors='coerce')+1e-4<pd.to_numeric(c['close'],errors='coerce')), 'yr'].value_counts().items() if pd.notna(y)], [yf.__setitem__(int(y), yf.get(int(y),0)+int(n)) for y,n in c.loc[(pd.to_numeric(c['volume'],errors='coerce').fillna(0)>0)&(pd.to_numeric(c['open'],errors='coerce')==pd.to_numeric(c['close'],errors='coerce'))&(pd.to_numeric(c['high'],errors='coerce')==pd.to_numeric(c['close'],errors='coerce')), 'yr'].value_counts().items() if pd.notna(y)] )]]; [print(f'{y} | total={yt[y]:,} | coll={yc.get(y,0)} | bad_ohlc={yb.get(y,0)} | flat_ohc={yf.get(y,0)} ({yf.get(y,0)/yt[y]:.2%})') for y in sorted(yt)]; assert sum(yb.values())==0 and sum(yc.values())<=20, 'KLINE_CORRUPT'; print('KLINE_INTEGRITY_OK')"
+```
+实时行情源真实 OHLC 契约冒烟（改动 `src/data/akshare_provider.py` 时必跑）：
+```powershell
+& $py -c "import datetime; from src.data.akshare_provider import fetch_akshare_daily; df=fetch_akshare_daily(datetime.date.today().strftime('%Y-%m-%d')); act=df[df['volume']>0]; flat=(act['open']==act['close']).mean(); assert len(df)>3000 and (df['low']>0).all() and flat<0.3, f'BAD_LIVE_OHLC len={len(df)} flat={flat:.2%}'; print('LIVE_OHLC_OK', len(df), f'flat={flat:.2%}')"
 ```
 
 ### 2. 核心断言核查清单

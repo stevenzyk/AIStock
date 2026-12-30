@@ -68,3 +68,91 @@ def test_data_source_circuit_breaker_lifecycle():
     assert br.can_execute() is False
     br.reset()
     assert br.can_execute() is True
+
+
+def test_is_valid_a_share_symbol_blocks_sh_and_sz_indices():
+    from src.data.history_panel import is_valid_a_share_symbol
+
+    # 沪市指数 (000xxx.SH / sh.000xxx / sh000xxx) 与深市指数 (399xxx.SZ) 必须拦截
+    for bad in ("000049.SH", "sh.000001", "sh000300", "000016.SH", "399001.SZ", "sz399102", "sz.399006"):
+        assert is_valid_a_share_symbol(bad, include_bj=True) is False, f"应拦截指数撞码: {bad}"
+
+    # 合法 A 股必须放行
+    for good in ("000049.SZ", "sz.000001", "sz000049", "600519.SH", "sh.600519", "300750.SZ", "688256.SH", "000049"):
+        assert is_valid_a_share_symbol(good, include_bj=True) is True, f"应放行合法 A 股: {good}"
+
+    assert is_valid_a_share_symbol("830799.BJ", include_bj=True) is True
+    assert is_valid_a_share_symbol("830799.BJ", include_bj=False) is False
+
+
+def test_validate_ohlc_and_append_blocks_zd_corruption(tmp_path):
+    from src.data.history_panel import append_daily_to_panel, validate_ohlc_dataframe
+
+    # 模拟腾讯 zd->low 负低价脏数据（必须硬拦截）
+    n = 60
+    df_bad_low = pd.DataFrame({
+        "code": [f"6000{i:02d}" for i in range(n)],
+        "date": ["2026-12-29"] * n,
+        "open": [19.0] * n,
+        "high": [19.0] * n,
+        "low": [-0.33] * n,
+        "close": [19.0] * n,
+        "volume": [100000.0] * n,
+    })
+    panel_file = tmp_path / "kline_panel.parquet"
+    with pytest.raises(ValueError, match="OHLC"):
+        append_daily_to_panel(df_bad_low, "2026-12-29", panel_path=str(panel_file), allow_partial=True)
+
+    # 模拟全市场 open == high == close 退化平盘脏数据（必须硬拦截）
+    df_flat = pd.DataFrame({
+        "code": [f"6000{i:02d}" for i in range(n)],
+        "date": ["2026-12-29"] * n,
+        "open": [19.0] * n,
+        "high": [19.0] * n,
+        "low": [19.0] * n,
+        "close": [19.0] * n,
+        "volume": [100000.0] * n,
+    })
+    with pytest.raises(ValueError, match="退化"):
+        validate_ohlc_dataframe(df_flat, strict=True)
+
+    # 停牌股 (volume == 0 且 close > 0) 允许将 0/NaN OHLC 归一为 close
+    df_susp = pd.DataFrame({
+        "code": ["600519", "000049"],
+        "date": ["2026-12-29", "2026-12-29"],
+        "open": [0.0, 18.90],
+        "high": [0.0, 19.29],
+        "low": [0.0, 18.68],
+        "close": [1532.0, 19.09],
+        "volume": [0.0, 3594200.0],
+    })
+    cleaned = validate_ohlc_dataframe(df_susp, strict=True)
+    assert float(cleaned.loc[0, "open"]) == 1532.0
+    assert float(cleaned.loc[0, "low"]) == 1532.0
+    assert float(cleaned.loc[1, "low"]) == 18.68
+
+
+def test_validate_panel_health_blocks_index_collision_and_flat_bars():
+    from src.data.history_panel import validate_panel_health_for_training
+
+    rows = []
+    dates = pd.date_range("2026-11-02", periods=30, freq="B").strftime("%Y-%m-%d").tolist()
+    # 构造 200 只正常股票 × 30 天 = 6000 行
+    for i in range(200):
+        c = f"60{i:04d}"
+        for d in dates:
+            rows.append({"code": c, "date": d, "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2, "volume": 10000.0})
+    df_ok = pd.DataFrame(rows)
+    res_ok = validate_panel_health_for_training(df_ok, context="unit")
+    assert res_ok["checked"] is True and res_ok["bad_ohlc"] == 0 and res_ok["collided_000_codes"] == 0
+
+    # 注入指股撞码 (000049 连续 10 天 close=1700)
+    coll_rows = [{"code": "000049", "date": d, "open": 1690.0, "high": 1720.0, "low": 1680.0, "close": 1700.0, "volume": 1e9} for d in dates[:10]]
+    with pytest.raises(ValueError, match="撞码"):
+        validate_panel_health_for_training(pd.concat([df_ok, pd.DataFrame(coll_rows)], ignore_index=True))
+
+    # 注入坏 OHLC (low=-0.33 > 50 行)
+    df_bad = df_ok.copy()
+    df_bad.loc[:60, "low"] = -0.33
+    with pytest.raises(ValueError, match="坏 OHLC"):
+        validate_panel_health_for_training(df_bad)

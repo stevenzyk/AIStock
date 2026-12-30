@@ -37,6 +37,11 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.config import get_settings
 from src.data.hithink_provider import _hithink_get
+from src.data.history_panel import (
+    is_valid_a_share_symbol,
+    validate_ohlc_dataframe,
+    validate_panel_health_for_training,
+)
 from src.risk.intelligence_client import validate_safe_public_url
 from src.utils.system_guard import LowMemoryGuardError, check_low_ram_guard
 
@@ -80,8 +85,14 @@ def _compute_qfq_panel(
     start_date: str,
 ) -> pd.DataFrame:
     """向量化复现同花顺官方前复权计算，并保留全量 10 年统计的 list_days。"""
-    # 1. 清洗日 K
+    # 1. 清洗日 K（必须在剥离 .SH/.SZ 之前按交易所+代码段配对过滤，彻底杜绝 000xxx.SH 指数覆盖深市股票！）
     df_k = df_k.copy()
+    raw_thscode_k = df_k["thscode"].astype(str).str.strip()
+    valid_k_mask = raw_thscode_k.apply(lambda x: is_valid_a_share_symbol(x, include_bj=False))
+    dropped_k = int((~valid_k_mask).sum())
+    if dropped_k > 0:
+        print(f"      [防撞码] daily-k 已剔除非 A 股/指数代码记录: {dropped_k:,} 行")
+    df_k = df_k.loc[valid_k_mask].copy()
     df_k["code"] = df_k["thscode"].astype(str).str.split(".").str[0].str.zfill(6)
     df_k = df_k[df_k["code"].str.startswith(_ALLOWED_PREFIXES)].copy()
     df_k["date"] = _ms_to_shanghai_date(df_k["date_ms"])
@@ -113,8 +124,10 @@ def _compute_qfq_panel(
     df_k["list_days"] = df_k.groupby("code", sort=False).cumcount().astype(np.int32) + 1
     df_k["prev_close"] = df_k.groupby("code", sort=False)["close"].shift(1)
 
-    # 2. 清洗复权事件并 merge_asof 对齐到 >= ex_date 的首个交易日
+    # 2. 清洗复权事件并 merge_asof 对齐到 >= ex_date 的首个交易日（同样先按交易所+代码段配对过滤）
     ev = df_ev.copy()
+    ev_valid_mask = ev["thscode"].astype(str).str.strip().apply(lambda x: is_valid_a_share_symbol(x, include_bj=False))
+    ev = ev.loc[ev_valid_mask].copy()
     ev["code"] = ev["thscode"].astype(str).str.split(".").str[0].str.zfill(6)
     ev = ev[ev["code"].isin(set(df_k["code"].unique()))].copy()
     ev["ex_date"] = _ms_to_shanghai_date(ev["ex_date_ms"])
@@ -237,10 +250,15 @@ def rebuild_panel_from_hithink(start_date: str = "2021-01-01", force_low_ram: bo
         panel["is_st"] = panel["name"].astype(str).str.contains("ST|退", regex=True, na=False)
 
         if existing_recent_meta is not None and not existing_recent_meta.empty:
-            # 1) 精确回填近期 turn / is_st / is_suspended / name 到重叠的 (code, date)
-            fill_cols = [c for c in ("turn", "is_st", "is_suspended", "name") if c in existing_recent_meta.columns]
+            # 1) 精确回填近期 turn / is_st / name 到重叠的 (code, date)，排除疑似指数撞码脏行避免污染换手率
+            clean_meta_mask = ~(
+                existing_recent_meta["code"].str.startswith("000")
+                & (pd.to_numeric(existing_recent_meta["close"], errors="coerce") > 300.0)
+            )
+            clean_old_meta = existing_recent_meta.loc[clean_meta_mask]
+            fill_cols = [c for c in ("turn", "is_st", "name") if c in clean_old_meta.columns]
             if fill_cols:
-                meta_sub = existing_recent_meta[["code", "date"] + fill_cols].drop_duplicates(subset=["code", "date"], keep="last")
+                meta_sub = clean_old_meta[["code", "date"] + fill_cols].drop_duplicates(subset=["code", "date"], keep="last")
                 merged_meta = panel.merge(meta_sub, on=["code", "date"], how="left", suffixes=("", "_old"))
                 for c in fill_cols:
                     old_c = f"{c}_old"
@@ -248,19 +266,28 @@ def rebuild_panel_from_hithink(start_date: str = "2021-01-01", force_low_ram: bo
                         merged_meta[c] = merged_meta[old_c].combine_first(merged_meta[c])
                         merged_meta = merged_meta.drop(columns=[old_c])
                 panel = merged_meta
-                del meta_sub, merged_meta
+                del meta_sub, merged_meta, clean_old_meta
                 gc.collect()
 
-            # 2) 若现有云端面板包含比 daily-k 更新的交易日，一并追加保留
+            # 2) 若现有云端面板包含比 daily-k 更新的交易日，仅保留通过 OHLC 物理校验的干净交易日
             max_dump_date = str(panel["date"].max())
             newer_rows = existing_recent_meta[existing_recent_meta["date"] > max_dump_date].copy()
             if not newer_rows.empty:
-                for c in panel.columns:
-                    if c not in newer_rows.columns:
-                        newer_rows[c] = np.nan
-                newer_rows = newer_rows[panel.columns]
-                panel = pd.concat([panel, newer_rows], ignore_index=True)
-                print(f"      已合并云端较新交易日 {len(newer_rows):,} 行 (> {max_dump_date})")
+                kept_newer: List[pd.DataFrame] = []
+                for dt_k, grp in newer_rows.groupby("date"):
+                    try:
+                        clean_grp = validate_ohlc_dataframe(grp, strict=True, context=f"rebuild_keep_{dt_k}")
+                        kept_newer.append(clean_grp)
+                    except ValueError as vexc:
+                        print(f"      [丢弃旧脏日线] 跳过 {dt_k}: {vexc}")
+                if kept_newer:
+                    newer_clean = pd.concat(kept_newer, ignore_index=True)
+                    for c in panel.columns:
+                        if c not in newer_clean.columns:
+                            newer_clean[c] = np.nan
+                    newer_clean = newer_clean[panel.columns]
+                    panel = pd.concat([panel, newer_clean], ignore_index=True)
+                    print(f"      已合并干净较新交易日 {len(newer_clean):,} 行 (> {max_dump_date})")
 
         panel["turn"] = pd.to_numeric(panel["turn"], errors="coerce").astype(np.float32)
         panel["is_st"] = panel["is_st"].fillna(False).astype(bool)
@@ -270,6 +297,9 @@ def rebuild_panel_from_hithink(start_date: str = "2021-01-01", force_low_ram: bo
             .sort_values(["code", "date"])
             .reset_index(drop=True)
         )
+
+        health = validate_panel_health_for_training(panel, context="rebuild_panel_hithink_dump")
+        print(f"      健康预检通过: {health}")
 
         print(f"[4/4] 原子写入 {target_panel}...")
         out_tmp = target_panel.with_suffix(".parquet.rebuild_tmp")

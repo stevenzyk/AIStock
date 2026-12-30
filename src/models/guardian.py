@@ -293,7 +293,10 @@ def evaluate_model_health(
 
     model = QuantLGBModel()
     model.load(m_path)
-    expected_cols = model.model.feature_name() if model.model is not None else list(eval_feat.columns)
+    if hasattr(model, "get_expected_features"):
+        expected_cols = model.get_expected_features() or list(eval_feat.columns)
+    else:
+        expected_cols = model.model.feature_name() if model.model is not None else list(eval_feat.columns)
     X_eval = pd.DataFrame(index=eval_feat.index)
     for c in expected_cols:
         X_eval[c] = eval_feat[c] if c in eval_feat.columns else np.float32(np.nan)
@@ -304,7 +307,11 @@ def evaluate_model_health(
     gc.collect()
 
     X_eval = cross_sectional_standardize(X_eval, dates=eval_meta["date"])
-    preds = model.predict(X_eval)
+    preds = (
+        model.predict(X_eval, dates=eval_meta["date"])
+        if getattr(model, "is_ensemble", False)
+        else model.predict(X_eval)
+    )
     eval_meta["pred"] = preds
     del X_eval
     gc.collect()

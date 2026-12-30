@@ -18,7 +18,19 @@ MODEL_EXCLUDED_RAW_SCALE_COLS = (
     # V3 5 偏移 + 合格池 Top-K 判决实证：虽抬高粗排 IC，但显著恶化头部 Top-5/Top-10 超额与 5 偏移 Sharpe，默认排除出训练
     "roe_qoq_change",
     "net_profit_growth_accel",
+    # 离线盲测待确认列：同报告期同比 ROE 变化，完成 --combo-eval 复核后暂不入默认训练
+    "roe_yoy_change",
+    # 干净 5 年回测已证伪的 V3a 6 项昼夜/CPV 特征（off0_Cum 从脏数据 397.27% 塌缩至 15.62%），永久排除出默认训练
+    "overnight_ret_5d",
+    "intraday_ret_5d",
+    "overnight_ret_20d",
+    "intraday_ret_20d",
+    "overnight_minus_intraday_20d",
+    "cpv_corr_20d",
 )
+
+# Option A (Blend_50_50_V2_Accel_3seed) 第二子模型组在 41 维 V2 基准之上额外引入的干净 PIT 边际加速特征
+MODEL_ENSEMBLE_ACCEL_EXTRA_COLS = ("net_profit_growth_accel",)
 
 
 def _group_rolling(series: pd.Series, codes: pd.Series, window: int, min_periods: int, agg: str) -> pd.Series:
@@ -239,9 +251,29 @@ def compute_alpha_features(df: pd.DataFrame) -> pd.DataFrame:
     ).clip(-1.0, 1.0)
 
     # 统一在 groupby("_code") 内执行 .shift(1) 确保 100% 因果性且绝不跨股票泄漏
+    # work 已按 ["_code", sort_key] 排序，逐列位移并原地弹出 raw，避免 7M 行整表复制 OOM
     feat_cols = list(raw.columns)
-    shifted = raw.groupby(codes, sort=False)[feat_cols].shift(1)
-    shifted["_orig_pos"] = work["_orig_pos"].values
-    shifted = shifted.sort_values("_orig_pos").drop(columns=["_orig_pos"])
-    shifted.index = df.index
-    return shifted
+    n_rows = len(work)
+    out_dtype = np.float32 if n_rows >= 500_000 else np.float64
+    code_arr = codes.to_numpy()
+    orig_pos = work["_orig_pos"].to_numpy()
+    inv_order = np.argsort(orig_pos) if n_rows > 0 else np.empty(0, dtype=np.int64)
+    is_group_start = np.empty(n_rows, dtype=bool)
+    if n_rows > 0:
+        is_group_start[0] = True
+        if n_rows > 1:
+            is_group_start[1:] = code_arr[1:] != code_arr[:-1]
+    del work
+    shifted_data: dict[str, np.ndarray] = {}
+    for col in feat_cols:
+        src = raw.pop(col).to_numpy(dtype=out_dtype, na_value=np.nan, copy=False)
+        dst = np.empty(n_rows, dtype=out_dtype)
+        if n_rows > 0:
+            dst[0] = np.nan
+            if n_rows > 1:
+                dst[1:] = src[:-1]
+            dst[is_group_start] = np.nan
+        shifted_data[col] = dst[inv_order] if n_rows > 0 else dst
+        del src, dst
+    del raw
+    return pd.DataFrame(shifted_data, index=df.index)

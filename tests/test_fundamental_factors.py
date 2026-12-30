@@ -75,3 +75,57 @@ def test_pit_fundamental_deltas_and_days_since_filing_no_lookahead():
     assert np.isclose(row_600001["net_profit_growth_accel"], 15.0, atol=1e-6)
     assert pd.isna(fin_cut[fin_cut["code"] == "000002"].iloc[0]["roe_qoq_change"])
 
+
+def test_roe_yoy_change_same_period_and_0430_deterministic():
+    # 故意打乱顺序：包含 2024 Q1/Q3/年报 与 2025 Q1（年报与次年 Q1 同为 04-30 披露）
+    # 以及一条非因果样本（上年同报告期披露日晚于当年披露日），验证严格无未来函数。
+    fin_df = pd.DataFrame({
+        "code": ["600519", "600519", "600519", "600519", "000001", "000001"],
+        "report_date": [
+            "2025-03-31",
+            "2024-12-31",
+            "2024-09-30",
+            "2024-03-31",
+            "2024-03-31",
+            "2025-03-31",
+        ],
+        "effective_date": [
+            "2025-04-30",
+            "2025-04-30",
+            "2024-10-31",
+            "2024-04-30",
+            "2025-06-01",  # 模拟非因果重述：上年同报告期披露日晚于当年
+            "2025-04-30",
+        ],
+        "roe": [10.39, 36.99, 25.59, 10.04, 8.00, 9.50],
+        "net_profit_growth": [11.64, 15.37, 15.08, 15.75, 5.00, 6.00],
+        "debt_to_assets": [0.15, 0.16, 0.14, 0.15, 0.90, 0.90],
+    })
+    price_df = pd.DataFrame({
+        "code": ["600519", "600519", "000001"],
+        "date": ["2024-05-06", "2025-05-06", "2025-05-06"],
+        "close": [1700.0, 1550.0, 12.0],
+    })
+
+    merged = merge_fundamental_features(price_df, fin_df)
+    # 2024-05-06 仅有 2024-03-31 一期，无去年同报告期 -> NaN
+    assert np.isclose(merged.loc[0, "roe"], 10.04, atol=1e-6)
+    assert pd.isna(merged.loc[0, "roe_yoy_change"])
+
+    # 2025-05-06 04-30 同日确定性选中 Q1(2025-03-31, 10.39) 而非年报(36.99)
+    # roe_yoy_change = 10.39 - 10.04 = +0.35（而非错误减 2024-09-30 得出 -15.20）
+    assert np.isclose(merged.loc[1, "roe"], 10.39, atol=1e-6)
+    assert np.isclose(merged.loc[1, "roe_yoy_change"], 0.35, atol=1e-6)
+
+    # 非因果上年同报告期（prev_eff_dt > curr_eff_dt）必须置为 NaN
+    assert np.isclose(merged.loc[2, "roe"], 9.50, atol=1e-6)
+    assert pd.isna(merged.loc[2, "roe_yoy_change"])
+
+    # 验证 prediction_service 推理端同口径（先按 effective_date, report_date 排序，再 enrich + drop_duplicates）
+    fin_cut = fin_df[fin_df["effective_date"] <= "2025-05-06"].sort_values(["effective_date", "report_date"])
+    fin_cut = enrich_pit_fundamental_deltas(fin_cut).drop_duplicates(subset=["code"], keep="last")
+    row_mt = fin_cut[fin_cut["code"] == "600519"].iloc[0]
+    assert np.isclose(row_mt["roe"], 10.39, atol=1e-6)
+    assert np.isclose(row_mt["roe_yoy_change"], 0.35, atol=1e-6)
+    assert pd.isna(fin_cut[fin_cut["code"] == "000001"].iloc[0]["roe_yoy_change"])
+

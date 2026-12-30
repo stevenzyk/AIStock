@@ -4,7 +4,11 @@ import numpy as np
 import pandas as pd
 
 from scripts.train_model import build_forward_target
-from src.factors.alpha158 import MODEL_EXCLUDED_RAW_SCALE_COLS, compute_alpha_features
+from src.factors.alpha158 import (
+    MODEL_ENSEMBLE_ACCEL_EXTRA_COLS,
+    MODEL_EXCLUDED_RAW_SCALE_COLS,
+    compute_alpha_features,
+)
 from src.models.lgb_model import QuantLGBModel, cross_sectional_standardize
 from src.strategy.prediction_service import run_cross_sectional_prediction
 
@@ -33,8 +37,16 @@ def test_alpha158_v2_dimensionless_features_and_excluded_cols():
         "days_since_filing",
         "roe_qoq_change",
         "net_profit_growth_accel",
+        "roe_yoy_change",
+        "overnight_ret_5d",
+        "intraday_ret_5d",
+        "overnight_ret_20d",
+        "intraday_ret_20d",
+        "overnight_minus_intraday_20d",
+        "cpv_corr_20d",
     ):
         assert ex_col in MODEL_EXCLUDED_RAW_SCALE_COLS
+    assert "net_profit_growth_accel" in MODEL_ENSEMBLE_ACCEL_EXTRA_COLS
     # 因果性：首行必须保持 NaN
     assert pd.isna(feat["macd_hist_pct"].iloc[0])
     assert pd.isna(feat["turn_ma5"].iloc[0])
@@ -259,3 +271,77 @@ def test_build_forward_target_industry_neutralization():
     assert abs(float(sub.loc[sub["industry"] == "医药生物", "y"].median())) < 1e-6
     # 小行业 (count=2<3) 回退全市场中位数（全市场中位数接近银行/医药之间，因此电子超额显著为正）
     assert float(sub.loc[sub["industry"] == "电子", "y"].median()) > 0.05
+
+
+def test_lgb_ensemble_50_50_rank_save_load_and_multiday_predict(tmp_path):
+    import json
+
+    rng = np.random.default_rng(2026)
+    dates_list = pd.date_range("2026-01-02", periods=90, freq="B").strftime("%Y-%m-%d").tolist()
+    rows = []
+    for d in dates_list:
+        for _ in range(12):
+            f1 = float(rng.normal())
+            f2 = float(rng.normal())
+            fa = float(rng.normal())
+            y = 0.02 * f1 - 0.01 * f2 + 0.015 * fa + float(rng.normal(0.0, 0.01))
+            rows.append((d, f1, f2, fa, y))
+    df_syn = pd.DataFrame(rows, columns=["date", "f1", "f2", "net_profit_growth_accel", "y"])
+    g1_cols = ["f1", "f2"]
+    g2_cols = ["f1", "f2", "net_profit_growth_accel"]
+
+    m = QuantLGBModel(objective="huber", huber_alpha=0.9, min_child_samples=10)
+    metrics = m.train_walk_forward_ensemble(
+        df_syn[g2_cols],
+        df_syn["y"],
+        df_syn["date"],
+        feature_groups=[("V2_base", 0.5, g1_cols), ("V3b_accel", 0.5, g2_cols)],
+        seeds=(42, 1024, 2026),
+        purge_days=5,
+        embargo_days=2,
+        n_splits=4,
+        num_boost_round=35,
+        early_stopping_rounds=15,
+    )
+    assert m.is_ensemble is True
+    assert metrics["n_splits_used"] == 4
+    assert metrics["oos_rank_ic"] > 0.3
+    assert metrics["oos_fold_positive_ratio"] == 1.0
+    assert m.get_expected_features() == g2_cols
+    assert m.get_num_trees() >= 20
+    imp = m.get_feature_importance()
+    assert set(imp.keys()) == set(g2_cols)
+
+    model_file = tmp_path / "lgb_model.txt"
+    m.save(str(model_file))
+    payload = json.loads(model_file.read_text(encoding="utf-8"))
+    assert payload["format"] == "aistock_lgb_ensemble_v1"
+    assert len(payload["groups"]) == 2
+    assert sum(len(g["models"]) for g in payload["groups"]) == 6
+
+    reloaded = QuantLGBModel()
+    reloaded.load(str(model_file))
+    assert reloaded.is_ensemble is True
+    assert reloaded.get_expected_features() == g2_cols
+    assert len(reloaded.ensemble_groups) == 2
+    assert sum(len(g["boosters"]) for g in reloaded.ensemble_groups) == 6
+
+    # 单日截面预测严格落在 (0, 1] 且等于 0.5 * rank(g1) + 0.5 * rank(g2)
+    X_day = df_syn.loc[df_syn["date"] == dates_list[-1], g2_cols].reset_index(drop=True)
+    p_day = reloaded.predict(X_day)
+    assert p_day.shape == (len(X_day),)
+    assert np.all((p_day > 0.0) & (p_day <= 1.0))
+
+    g1_raw = np.mean([b.predict(X_day[g1_cols]) for b in reloaded.ensemble_groups[0]["boosters"]], axis=0)
+    g2_raw = np.mean([b.predict(X_day[g2_cols]) for b in reloaded.ensemble_groups[1]["boosters"]], axis=0)
+    expected_day = 0.5 * pd.Series(g1_raw).rank(pct=True).to_numpy() + 0.5 * pd.Series(g2_raw).rank(pct=True).to_numpy()
+    np.testing.assert_allclose(p_day, expected_day, atol=1e-12)
+
+    # 多日预测按日期独立做截面百分位 Rank 融合
+    sub_multi = df_syn[df_syn["date"].isin(dates_list[-3:])].reset_index(drop=True)
+    p_multi = reloaded.predict(sub_multi[g2_cols], dates=sub_multi["date"])
+    assert p_multi.shape == (len(sub_multi),)
+    for d in dates_list[-3:]:
+        d_mask = (sub_multi["date"] == d).to_numpy()
+        p_single_d = reloaded.predict(sub_multi.loc[d_mask, g2_cols])
+        np.testing.assert_allclose(p_multi[d_mask], p_single_d, atol=1e-12)

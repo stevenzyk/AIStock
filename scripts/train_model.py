@@ -15,7 +15,11 @@ import numpy as np
 from src.config import get_settings
 from src.utils.logger import setup_quant_logger
 from src.data.history_panel import validate_panel_health_for_training
-from src.factors.alpha158 import MODEL_EXCLUDED_RAW_SCALE_COLS, compute_alpha_features
+from src.factors.alpha158 import (
+    MODEL_ENSEMBLE_ACCEL_EXTRA_COLS,
+    MODEL_EXCLUDED_RAW_SCALE_COLS,
+    compute_alpha_features,
+)
 from src.factors.fundamental import FUNDAMENTAL_COLS, merge_fundamental_features
 from src.models.lgb_model import QuantLGBModel, cross_sectional_standardize
 from src.utils.system_guard import LowMemoryGuardError, check_retrain_ram_guard
@@ -151,6 +155,8 @@ def train_pipeline(
     neutralize_size: bool = False,
     neutralize_industry: bool = False,
     huber_alpha: float = 0.9,
+    ensemble_blend: bool = True,
+    ensemble_seeds: tuple[int, ...] = (42, 1024, 2026),
 ) -> QuantLGBModel:
     """
     全市场 LightGBM Huber 多因子排序模型自动化训练流水线 (决策 1-B + 6-A):
@@ -235,14 +241,34 @@ def train_pipeline(
     del fin_aligned, finance_df
     gc.collect()
 
+    use_ensemble = False
+    v2_cols: list[str] = []
+    keep_cols: list[str] = []
     if clean_features:
         drop_cols = [c for c in MODEL_EXCLUDED_RAW_SCALE_COLS if c in features.columns]
         # 剔除完全全 NaN 的死列（例如未采集到的 ocf_to_np 或缺失 turn 的小表）
-        all_na_cols = [c for c in features.columns if features[c].isna().all()]
-        final_drop = sorted(set(drop_cols + all_na_cols))
-        if final_drop:
-            features = features.drop(columns=final_drop, errors="ignore")
-            logger.info(f"🧹 [V2特征清洗] 已剔除原始量纲/死列 ({len(final_drop)}): {final_drop}")
+        all_na_cols = {c for c in features.columns if features[c].isna().all()}
+        excluded_set = set(drop_cols) | all_na_cols
+        v2_cols = [c for c in features.columns if c not in excluded_set]
+        accel_extra = [
+            c for c in MODEL_ENSEMBLE_ACCEL_EXTRA_COLS
+            if c in features.columns and c not in all_na_cols
+        ]
+        use_ensemble = bool(ensemble_blend and len(accel_extra) > 0 and n_dates >= 60 and len(v2_cols) > 0)
+        if use_ensemble:
+            keep_cols = v2_cols + [c for c in accel_extra if c not in v2_cols]
+            final_drop = sorted(c for c in features.columns if c not in set(keep_cols))
+            if final_drop:
+                features = features.drop(columns=final_drop, errors="ignore")
+            logger.info(
+                f"🧩 [Option A 双组融合] 保留 {len(keep_cols)} 列 (V2={len(v2_cols)} + accel={len(accel_extra)}), "
+                f"剔除原始量纲/噪声/死列 ({len(final_drop)}): {final_drop}"
+            )
+        else:
+            final_drop = sorted(excluded_set)
+            if final_drop:
+                features = features.drop(columns=final_drop, errors="ignore")
+                logger.info(f"🧹 [V2特征清洗] 已剔除原始量纲/死列 ({len(final_drop)}): {final_drop}")
 
     # 3. 构造严格可执行的 T+1 开盘 -> T+5 收盘 超额收益标签（转 float32 并及时释放中间面板防高内存峰值）
 
@@ -289,10 +315,26 @@ def train_pipeline(
     if len(X) == 0:
         raise ValueError("❌ 训练特征矩阵有效样本行为 0，无法训练模型！")
 
-    # 4. Walk-Forward + Huber 回归训练
+    # 4. Walk-Forward + Huber 回归训练（Option A: 50/50 V2 + V3b_accel 3-seed 单文件原子融合）
     t_start = time.time()
     model = QuantLGBModel(objective="huber", huber_alpha=huber_alpha)
-    wf_metrics = model.train_walk_forward(X, y, dates=valid_dates, purge_days=5)
+    if use_ensemble:
+        feature_groups = [
+            ("V2_41", 0.5, v2_cols),
+            ("V3b_accel_42", 0.5, keep_cols),
+        ]
+        wf_metrics = model.train_walk_forward_ensemble(
+            X,
+            y,
+            dates=valid_dates,
+            feature_groups=feature_groups,
+            seeds=ensemble_seeds,
+            purge_days=5,
+            embargo_days=2,
+            n_splits=4,
+        )
+    else:
+        wf_metrics = model.train_walk_forward(X, y, dates=valid_dates, purge_days=5)
     t_elapsed = round(time.time() - t_start, 2)
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -310,6 +352,9 @@ def train_pipeline(
 
     model.summary = {
         "status": "success",
+        "model_architecture": "Blend_50_50_V2_Accel_3seed" if use_ensemble else "single_lgb",
+        "ensemble_submodels": sum(len(g["boosters"]) for g in model.ensemble_groups) if model.is_ensemble else 1,
+        "ensemble_meta": model.ensemble_meta,
         "objective": "huber",
         "huber_alpha": float(huber_alpha),
         "clean_features": bool(clean_features),

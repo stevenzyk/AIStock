@@ -382,7 +382,8 @@ def run_cross_sectional_prediction(
             if "code" in fin_raw.columns:
                 fin_raw["code"] = fin_raw["code"].astype(str).str.split(".").str[0].str.zfill(6)
             if "effective_date" in fin_raw.columns:
-                fin_raw = fin_raw.sort_values("effective_date")
+                sort_fin_cols = ["effective_date", "report_date"] if "report_date" in fin_raw.columns else ["effective_date"]
+                fin_raw = fin_raw.sort_values(sort_fin_cols)
                 if latest_date is not None:
                     eff_str = pd.to_datetime(fin_raw["effective_date"], errors="coerce").dt.strftime("%Y-%m-%d")
                     fin_raw = fin_raw[eff_str <= latest_date]
@@ -421,8 +422,11 @@ def run_cross_sectional_prediction(
         from scripts.train_model import train_pipeline
         model = train_pipeline(data_path=target_data_file, output_path=model_path, allow_short_window=True)
 
-    # 对齐模型特征列（兼容旧模型或新 38+7 模型）
-    expected_cols = model.model.feature_name() if model.model is not None else list(features_latest.columns)
+    # 对齐模型特征列（兼容旧单模型与 Option A 原子融合包）
+    if hasattr(model, "get_expected_features"):
+        expected_cols = model.get_expected_features() or list(features_latest.columns)
+    else:
+        expected_cols = model.model.feature_name() if model.model is not None else list(features_latest.columns)
     X_pred = pd.DataFrame(index=features_latest.index)
     for c in expected_cols:
         X_pred[c] = features_latest[c] if c in features_latest.columns else np.float32(np.nan)

@@ -309,7 +309,32 @@ print(f"PUSHED_OK: {{target}} ({{target.stat().st_size}} bytes)")
     res = _run_ssh_command(conn_info, cmd_remote, stdin_text=b64_model)
     if res.returncode != 0 or "PUSHED_OK:" not in res.stdout:
         raise RuntimeError(f"模型回传云端失败 (rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
-    return res.stdout.strip()
+    out_msg = res.stdout.strip()
+
+    meta_path = model_path.with_name("lgb_model_meta.json")
+    if meta_path.exists() and meta_path.stat().st_size > 0:
+        b64_meta = base64.b64encode(meta_path.read_bytes()).decode("ascii")
+        meta_script = f"""
+import base64, os, pathlib, sys
+raw = base64.b64decode("".join(sys.stdin.read().split()))
+target = pathlib.Path({remote_root!r}) / "storage" / "models" / "lgb_model_meta.json"
+target.parent.mkdir(parents=True, exist_ok=True)
+tmp = target.with_name("lgb_model_meta.json.upload_tmp")
+tmp.write_bytes(raw)
+os.replace(tmp, target)
+print(f"META_PUSHED_OK: {{target}} ({{target.stat().st_size}} bytes)")
+""".strip()
+        meta_script_b64 = base64.b64encode(meta_script.encode("utf-8")).decode("ascii")
+        cmd_meta = (
+            f"{remote_root}/.venv/bin/python -c "
+            "'import base64,sys;exec(base64.b64decode(sys.argv[1]))' "
+            f"{meta_script_b64}"
+        )
+        m_res = _run_ssh_command(conn_info, cmd_meta, stdin_text=b64_meta)
+        if m_res.returncode != 0 or "META_PUSHED_OK:" not in m_res.stdout:
+            raise RuntimeError(f"模型元数据回传云端失败 (rc={m_res.returncode}): {m_res.stderr.strip() or m_res.stdout.strip()}")
+        out_msg = f"{out_msg} | {m_res.stdout.strip()}"
+    return out_msg
 
 
 def run_sync_and_retrain(

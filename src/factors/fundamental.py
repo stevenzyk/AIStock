@@ -15,6 +15,7 @@ FUNDAMENTAL_STATIC_COLS = [
 FUNDAMENTAL_DYNAMIC_COLS = [
     "roe_qoq_change",
     "net_profit_growth_accel",
+    "roe_yoy_change",
     "days_since_filing",
 ]
 
@@ -23,15 +24,16 @@ FUNDAMENTAL_COLS = FUNDAMENTAL_STATIC_COLS + FUNDAMENTAL_DYNAMIC_COLS
 
 def enrich_pit_fundamental_deltas(finance_df: Optional[pd.DataFrame]) -> pd.DataFrame:
     """
-    基于 PIT 披露序列按 ["code", "effective_date"] 组内派生财报边际加速特征：
-    - roe_qoq_change: 相邻已披露财报 ROE 差值
+    基于 PIT 披露序列按 ["code", "effective_date"] / ["code", "report_date"] 组内派生财报边际加速特征：
+    - roe_qoq_change: 相邻已披露财报 ROE 差值（存在 report_date 时 04-30 同日确定性保留最新报告期 Q1）
     - net_profit_growth_accel: 相邻已披露财报净利润增速差值 (SUE Proxy)
-    严格无未来函数（仅向后 diff(1)）；同日重复记录取 keep="last" 避免虚假零差值；
-    缺失值或单期截面保持 np.nan（严禁 fillna(0.0)）。
+    - roe_yoy_change: 同报告期同比 ROE 差值（按 report_date 的 MM-DD 与上一年同报告期配对，且严格校验 prev_eff_dt <= curr_eff_dt）
+    严格无未来函数；缺失值或单期截面保持 np.nan（严禁 fillna(0.0)）。
     """
+    delta_target_cols = ("roe_qoq_change", "net_profit_growth_accel", "roe_yoy_change")
     if finance_df is None or finance_df.empty:
         out = finance_df.copy() if finance_df is not None else pd.DataFrame()
-        for col in ("roe_qoq_change", "net_profit_growth_accel"):
+        for col in delta_target_cols:
             if col not in out.columns:
                 out[col] = np.nan
         return out
@@ -48,42 +50,92 @@ def enrich_pit_fundamental_deltas(finance_df: Optional[pd.DataFrame]) -> pd.Data
         for src_col, dst_col in delta_pairs
         if src_col in fin.columns and (dst_col not in fin.columns or fin[dst_col].isna().all())
     ]
+    need_yoy = "roe" in fin.columns and (
+        "roe_yoy_change" not in fin.columns or fin["roe_yoy_change"].isna().all()
+    )
 
-    for _, dst_col in delta_pairs:
-        if dst_col not in fin.columns:
-            fin[dst_col] = np.nan
+    for col in delta_target_cols:
+        if col not in fin.columns:
+            fin[col] = np.nan
 
-    if not need_pairs or "effective_date" not in fin.columns:
+    if (not need_pairs and not need_yoy) or "effective_date" not in fin.columns:
         return fin.drop(columns=["_code"], errors="ignore")
 
+    has_rep_dt = "report_date" in fin.columns
     fin["_eff_dt"] = pd.to_datetime(fin["effective_date"], errors="coerce")
-    dedup = (
-        fin.dropna(subset=["_code", "_eff_dt"])
-        .sort_values(["_code", "_eff_dt"])
-        .drop_duplicates(subset=["_code", "_eff_dt"], keep="last")
-        .copy()
-    )
-    if dedup.empty:
-        return fin.drop(columns=["_code", "_eff_dt"], errors="ignore")
+    if has_rep_dt:
+        fin["_rep_dt"] = pd.to_datetime(fin["report_date"], errors="coerce")
+    fin["_orig_pos"] = np.arange(len(fin))
 
-    derived_cols = ["_code", "_eff_dt"]
-    for src_col, dst_col in need_pairs:
-        s_num = pd.to_numeric(dedup[src_col], errors="coerce")
-        dedup[dst_col] = s_num.groupby(dedup["_code"], sort=False).diff(1)
-        derived_cols.append(dst_col)
+    merged = fin
+    if need_pairs:
+        sort_cols = ["_code", "_eff_dt", "_rep_dt"] if has_rep_dt else ["_code", "_eff_dt"]
+        dedup = (
+            fin.dropna(subset=["_code", "_eff_dt"])
+            .sort_values(sort_cols)
+            .drop_duplicates(subset=["_code", "_eff_dt"], keep="last")
+            .copy()
+        )
+        if not dedup.empty:
+            derived_cols = ["_code", "_eff_dt"]
+            for src_col, dst_col in need_pairs:
+                s_num = pd.to_numeric(dedup[src_col], errors="coerce")
+                dedup[dst_col] = s_num.groupby(dedup["_code"], sort=False).diff(1)
+                derived_cols.append(dst_col)
 
-    drop_old = [dst_col for _, dst_col in need_pairs]
-    fin_base = fin.drop(columns=drop_old, errors="ignore")
-    fin_base["_orig_pos"] = np.arange(len(fin_base))
-    merged = pd.merge(
-        fin_base,
-        dedup[derived_cols],
-        on=["_code", "_eff_dt"],
-        how="left",
+            drop_old = [dst_col for _, dst_col in need_pairs]
+            fin_base = merged.drop(columns=drop_old, errors="ignore")
+            merged = pd.merge(
+                fin_base,
+                dedup[derived_cols],
+                on=["_code", "_eff_dt"],
+                how="left",
+            )
+
+    if need_yoy and has_rep_dt:
+        rep_dedup = (
+            fin.dropna(subset=["_code", "_eff_dt", "_rep_dt"])
+            .sort_values(["_code", "_rep_dt", "_eff_dt"])
+            .drop_duplicates(subset=["_code", "_rep_dt"], keep="last")
+            .copy()
+        )
+        if not rep_dedup.empty:
+            rep_dedup["_rep_year"] = rep_dedup["_rep_dt"].dt.year
+            rep_dedup["_rep_mmdd"] = rep_dedup["_rep_dt"].dt.strftime("%m-%d")
+            rep_dedup["_roe_num"] = pd.to_numeric(rep_dedup["roe"], errors="coerce")
+
+            prev_df = rep_dedup[["_code", "_rep_year", "_rep_mmdd", "_roe_num", "_eff_dt"]].copy()
+            prev_df["_match_year"] = prev_df["_rep_year"] + 1
+            prev_df = prev_df.drop(columns=["_rep_year"]).rename(
+                columns={"_roe_num": "_prev_roe", "_eff_dt": "_prev_eff_dt"}
+            )
+            merged_yoy = pd.merge(
+                rep_dedup[["_code", "_rep_dt", "_rep_year", "_rep_mmdd", "_roe_num", "_eff_dt"]],
+                prev_df,
+                left_on=["_code", "_rep_year", "_rep_mmdd"],
+                right_on=["_code", "_match_year", "_rep_mmdd"],
+                how="left",
+            )
+            causal_ok = merged_yoy["_prev_eff_dt"].notna() & (
+                merged_yoy["_prev_eff_dt"] <= merged_yoy["_eff_dt"]
+            )
+            merged_yoy["roe_yoy_change"] = (
+                merged_yoy["_roe_num"] - merged_yoy["_prev_roe"]
+            ).where(causal_ok, np.nan)
+
+            merged = merged.drop(columns=["roe_yoy_change"], errors="ignore")
+            merged = pd.merge(
+                merged,
+                merged_yoy[["_code", "_rep_dt", "roe_yoy_change"]],
+                on=["_code", "_rep_dt"],
+                how="left",
+            )
+
+    merged = merged.sort_values("_orig_pos").drop(
+        columns=["_orig_pos", "_code", "_eff_dt", "_rep_dt"], errors="ignore"
     )
-    merged = merged.sort_values("_orig_pos").drop(columns=["_orig_pos", "_code", "_eff_dt"], errors="ignore")
     merged.index = finance_df.index
-    for col in ("roe_qoq_change", "net_profit_growth_accel"):
+    for col in delta_target_cols:
         if col not in merged.columns:
             merged[col] = np.nan
     return merged
@@ -119,14 +171,24 @@ def merge_fundamental_features(
             "_merge_dt": pd.to_datetime(feat["date"], errors="coerce").reset_index(drop=True),
         })
 
-        fin_sub = fin[["code", "effective_date"] + avail_fin_cols].copy()
+        sub_cols = ["code", "effective_date"] + (["report_date"] if "report_date" in fin.columns else []) + avail_fin_cols
+        fin_sub = fin[sub_cols].copy()
         fin_sub = fin_sub.rename(columns={"code": "_merge_code"})
         fin_sub["_eff_dt"] = pd.to_datetime(fin_sub["effective_date"], errors="coerce")
-        fin_sub = (
-            fin_sub.dropna(subset=["_merge_code", "_eff_dt"])
-            .sort_values(["_eff_dt", "_merge_code"])
-            .drop_duplicates(subset=["_merge_code", "_eff_dt"], keep="last")
-        )
+        if "report_date" in fin_sub.columns:
+            fin_sub["_rep_dt"] = pd.to_datetime(fin_sub["report_date"], errors="coerce")
+            fin_sub = (
+                fin_sub.dropna(subset=["_merge_code", "_eff_dt"])
+                .sort_values(["_eff_dt", "_rep_dt", "_merge_code"])
+                .drop_duplicates(subset=["_merge_code", "_eff_dt"], keep="last")
+                .sort_values(["_eff_dt", "_merge_code"])
+            )
+        else:
+            fin_sub = (
+                fin_sub.dropna(subset=["_merge_code", "_eff_dt"])
+                .sort_values(["_eff_dt", "_merge_code"])
+                .drop_duplicates(subset=["_merge_code", "_eff_dt"], keep="last")
+            )
 
         valid_dt_mask = key_df["_merge_dt"].notna()
         key_valid = key_df.loc[valid_dt_mask].sort_values(["_merge_dt", "_merge_code"])

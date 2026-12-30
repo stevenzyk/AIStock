@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
+import os
 from typing import Any, Dict, List, Optional
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+
+ENSEMBLE_FORMAT_TAG = "aistock_lgb_ensemble_v1"
 
 
 def _is_binary_01_series(s: pd.Series) -> bool:
@@ -85,23 +89,15 @@ class QuantLGBModel:
         self.lambda_l2 = float(lambda_l2)
         self.min_child_samples = int(min_child_samples)
         self.summary: Dict[str, Any] = {}
+        self.ensemble_groups: List[Dict[str, Any]] = []
+        self.ensemble_meta: Dict[str, Any] = {}
 
-    def train(
-        self,
-        X: pd.DataFrame,
-        y: pd.Series,
-        valid_X: Optional[pd.DataFrame] = None,
-        valid_y: Optional[pd.Series] = None,
-        num_boost_round: int = 100,
-        early_stopping_rounds: int = 50,
-    ):
-        train_data = lgb.Dataset(X, label=y)
-        eff_min_child = (
-            min(self.min_child_samples, max(5, len(X) // 10))
-            if len(X) < 200
-            else self.min_child_samples
-        )
-        params = {
+    @property
+    def is_ensemble(self) -> bool:
+        return bool(self.ensemble_groups)
+
+    def _build_params(self, eff_min_child: int, seed: int = 42) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
             "objective": self.objective,
             "metric": "rmse",
             "learning_rate": 0.05,
@@ -111,13 +107,34 @@ class QuantLGBModel:
             "feature_fraction": 0.8,
             "bagging_fraction": 0.8,
             "bagging_freq": 1,
-            "seed": 42,
+            "seed": int(seed),
             "deterministic": True,
             "n_jobs": 8,
             "verbose": -1,
         }
         if self.objective == "huber":
             params["alpha"] = self.huber_alpha
+        return params
+
+    def train(
+        self,
+        X: pd.DataFrame,
+        y: pd.Series,
+        valid_X: Optional[pd.DataFrame] = None,
+        valid_y: Optional[pd.Series] = None,
+        num_boost_round: int = 100,
+        early_stopping_rounds: int = 50,
+        seed: int = 42,
+    ):
+        self.ensemble_groups = []
+        self.ensemble_meta = {}
+        train_data = lgb.Dataset(X, label=y)
+        eff_min_child = (
+            min(self.min_child_samples, max(5, len(X) // 10))
+            if len(X) < 200
+            else self.min_child_samples
+        )
+        params = self._build_params(eff_min_child, seed=seed)
         valid_sets = [train_data]
         valid_names = ["train"]
         callbacks = []
@@ -314,19 +331,388 @@ class QuantLGBModel:
             "fold_metrics": fold_metrics,
         }
 
-    def predict(self, X: pd.DataFrame) -> np.ndarray:
+    def train_walk_forward_ensemble(
+        self,
+        X: pd.DataFrame,
+        y: pd.Series,
+        dates: pd.Series,
+        feature_groups: List[tuple[str, float, List[str]]],
+        seeds: tuple[int, ...] = (42, 1024, 2026),
+        purge_days: int = 5,
+        embargo_days: int = 2,
+        n_splits: int = 4,
+        train_ratio: float = 0.8,
+        num_boost_round: int = 200,
+        early_stopping_rounds: int = 50,
+    ) -> Dict[str, Any]:
+        """
+        单文件原子双特征组多种子截面 Rank 融合 Walk-Forward 训练（Option A: Blend_50_50_V2_Accel_3seed）：
+        - 每折按严格 Purge + Embargo 隔离带训练各特征组的多随机种子 Huber LightGBM，取组内均值后按交易日做截面百分位 Rank 加权融合；
+        - 最终按各组有效折 best_iteration 中位数在全样本上重训各组全部种子，封装为单一模型对象（原子 JSON 存储）。
+        """
+        if not feature_groups:
+            raise ValueError("feature_groups 不能为空")
+        valid_groups = [
+            (str(g_name), float(g_weight), list(g_cols))
+            for g_name, g_weight, g_cols in feature_groups
+            if len(g_cols) > 0
+        ]
+        if not valid_groups:
+            raise ValueError("feature_groups 中无有效特征列")
+        total_w = sum(g_w for _, g_w, _ in valid_groups)
+        if total_w <= 0.0:
+            raise ValueError("feature_groups 权重和必须为正数")
+
+        purge_d = max(0, int(purge_days))
+        embargo_d = max(0, int(embargo_days))
+        gap_d = purge_d + embargo_d
+        seed_tuple = tuple(int(s) for s in seeds) if seeds else (42,)
+
+        dates_arr = pd.Series(dates).to_numpy()
+        valid_date_mask = ~pd.isna(dates_arr)
+        unique_dates = sorted(pd.unique(dates_arr[valid_date_mask]).tolist())
+        n_dates = len(unique_dates)
+
+        splits: List[tuple[int, int, int]] = []
+        if n_dates >= 10:
+            if n_dates < 60 or int(n_splits) <= 1:
+                split_idx = max(4, int(n_dates * train_ratio))
+                train_end_idx = split_idx - gap_d
+                if train_end_idx < 2:
+                    train_end_idx = max(2, split_idx - purge_d)
+                splits.append((train_end_idx, split_idx, n_dates))
+            else:
+                base_train_end = max(10, int(n_dates * 0.4))
+                val_chunks = np.array_split(np.arange(base_train_end, n_dates), int(n_splits))
+                for chunk in val_chunks:
+                    if len(chunk) == 0:
+                        continue
+                    val_start_idx = int(chunk[0])
+                    val_end_idx = int(chunk[-1]) + 1
+                    train_end_idx = val_start_idx - gap_d
+                    if train_end_idx < 10:
+                        continue
+                    splits.append((train_end_idx, val_start_idx, val_end_idx))
+
+        group_best_iters: Dict[str, List[int]] = {g_name: [] for g_name, _, _ in valid_groups}
+        all_ics: List[float] = []
+        all_rank_ics: List[float] = []
+        all_sq_errs: List[np.ndarray] = []
+        fold_metrics: List[Dict[str, Any]] = []
+        total_oos_samples = 0
+
+        for fold_idx, (train_end_idx, val_start_idx, val_end_idx) in enumerate(splits, start=1):
+            tr_dates = unique_dates[:train_end_idx]
+            va_dates = unique_dates[val_start_idx:val_end_idx]
+            train_mask = np.isin(dates_arr, tr_dates)
+            valid_mask = np.isin(dates_arr, va_dates)
+
+            y_tr = y.loc[train_mask]
+            y_va = y.loc[valid_mask]
+            if len(y_va) < 5 or len(y_tr) < 10:
+                continue
+
+            va_dates_arr = dates_arr[valid_mask]
+            va_dates_ser = pd.Series(va_dates_arr)
+            y_va_vals = y_va.to_numpy(dtype=np.float64)
+            eff_min_child = (
+                min(self.min_child_samples, max(5, len(y_tr) // 10))
+                if len(y_tr) < 200
+                else self.min_child_samples
+            )
+
+            blended_rank_va = np.zeros(len(y_va), dtype=np.float64)
+            blended_raw_va = np.zeros(len(y_va), dtype=np.float64)
+            fold_best_iters: List[int] = []
+
+            for g_name, g_weight, g_cols in valid_groups:
+                X_tr_g = X.loc[train_mask, g_cols]
+                X_va_g = X.loc[valid_mask, g_cols]
+                ds_tr = lgb.Dataset(X_tr_g, label=y_tr, free_raw_data=False)
+                ds_va = lgb.Dataset(X_va_g, label=y_va, reference=ds_tr, free_raw_data=False)
+                p_va_sum = np.zeros(len(y_va), dtype=np.float64)
+                for sd in seed_tuple:
+                    params_s = self._build_params(eff_min_child, seed=sd)
+                    booster = lgb.train(
+                        params_s,
+                        ds_tr,
+                        num_boost_round=num_boost_round,
+                        valid_sets=[ds_tr, ds_va],
+                        valid_names=["train", "valid"],
+                        callbacks=[lgb.early_stopping(stopping_rounds=early_stopping_rounds, verbose=False)],
+                    )
+                    p_va_sum += booster.predict(X_va_g)
+                    b_iter = int(getattr(booster, "best_iteration", 0) or booster.num_trees() or 100)
+                    group_best_iters[g_name].append(b_iter)
+                    fold_best_iters.append(b_iter)
+                    del booster
+                del ds_tr, ds_va
+                p_va_g = p_va_sum / float(len(seed_tuple))
+                w_norm = g_weight / total_w
+                blended_raw_va += w_norm * p_va_g
+                if va_dates_ser.nunique() > 1:
+                    r_g = pd.Series(p_va_g).groupby(va_dates_ser, sort=False).rank(pct=True).to_numpy(dtype=np.float64)
+                else:
+                    r_g = pd.Series(p_va_g).rank(pct=True).to_numpy(dtype=np.float64)
+                blended_rank_va += w_norm * r_g
+
+            sq_err = (blended_raw_va - y_va_vals) ** 2
+            fold_rmse = float(np.sqrt(np.mean(sq_err)))
+
+            eval_df = pd.DataFrame({
+                "date": va_dates_arr,
+                "pred": blended_rank_va,
+                "target": y_va_vals,
+            })
+            f_ics: List[float] = []
+            f_rank_ics: List[float] = []
+            for _, grp in eval_df.groupby("date", sort=False):
+                if len(grp) >= 3 and grp["pred"].std() > 1e-12 and grp["target"].std() > 1e-12:
+                    ic_val = grp["pred"].corr(grp["target"], method="pearson")
+                    ric_val = grp["pred"].corr(grp["target"], method="spearman")
+                    if pd.notna(ic_val):
+                        f_ics.append(float(ic_val))
+                    if pd.notna(ric_val):
+                        f_rank_ics.append(float(ric_val))
+
+            fold_ic = float(np.nanmean(f_ics)) if f_ics else 0.0
+            fold_ric = float(np.nanmean(f_rank_ics)) if f_rank_ics else 0.0
+            fold_ric_std = float(np.std(f_rank_ics)) if len(f_rank_ics) >= 2 else 0.0
+            fold_ricir = float(fold_ric / fold_ric_std) if fold_ric_std > 1e-12 else 0.0
+
+            fold_metrics.append({
+                "fold": int(fold_idx),
+                "train_start": str(tr_dates[0]),
+                "train_end": str(tr_dates[-1]),
+                "val_start": str(va_dates[0]),
+                "val_end": str(va_dates[-1]),
+                "gap_days": int(val_start_idx - train_end_idx),
+                "train_samples": int(len(y_tr)),
+                "val_samples": int(len(y_va)),
+                "oos_ic": round(fold_ic, 4),
+                "oos_rank_ic": round(fold_ric, 4),
+                "oos_rank_icir": round(fold_ricir, 4),
+                "oos_rmse": round(fold_rmse, 4),
+                "best_iteration": int(np.median(fold_best_iters)) if fold_best_iters else 100,
+            })
+
+            all_ics.extend(f_ics)
+            all_rank_ics.extend(f_rank_ics)
+            all_sq_errs.append(sq_err)
+            total_oos_samples += int(len(y_va))
+
+        # 使用各组有效折 best_iteration 中位数在全样本上重训各组全部种子
+        eff_min_child_full = (
+            min(self.min_child_samples, max(5, len(X) // 10))
+            if len(X) < 200
+            else self.min_child_samples
+        )
+        trained_groups: List[Dict[str, Any]] = []
+        for g_name, g_weight, g_cols in valid_groups:
+            iters_g = group_best_iters[g_name]
+            final_rounds_g = max(20, min(int(np.median(iters_g)) if iters_g else min(100, num_boost_round), 100))
+            ds_full = lgb.Dataset(X[g_cols], label=y, free_raw_data=False)
+            boosters_g: List[lgb.Booster] = []
+            for sd in seed_tuple:
+                params_s = self._build_params(eff_min_child_full, seed=sd)
+                b_full = lgb.train(
+                    params_s,
+                    ds_full,
+                    num_boost_round=final_rounds_g,
+                    valid_sets=[ds_full],
+                    valid_names=["train"],
+                )
+                boosters_g.append(b_full)
+            del ds_full
+            trained_groups.append({
+                "name": g_name,
+                "weight": float(g_weight),
+                "features": list(g_cols),
+                "boosters": boosters_g,
+            })
+
+        self.ensemble_groups = trained_groups
+        self.model = self.ensemble_groups[0]["boosters"][0]
+        self.ensemble_meta = {
+            "format": ENSEMBLE_FORMAT_TAG,
+            "blend_method": "cross_sectional_rank_equal",
+            "seeds": list(seed_tuple),
+            "groups": [
+                {
+                    "name": g["name"],
+                    "weight": g["weight"],
+                    "n_features": len(g["features"]),
+                    "n_seeds": len(g["boosters"]),
+                    "num_trees": [b.num_trees() for b in g["boosters"]],
+                }
+                for g in self.ensemble_groups
+            ],
+        }
+
+        if not fold_metrics:
+            return {
+                "oos_samples": 0,
+                "oos_ic": 0.0,
+                "oos_rank_ic": 0.0,
+                "oos_rank_icir": 0.0,
+                "oos_rmse": 0.0,
+                "oos_fold_positive_ratio": 0.0,
+                "fold_metrics": [],
+                "n_splits_used": 0,
+                "purge_days": purge_d,
+                "embargo_days": embargo_d,
+                "ensemble_meta": self.ensemble_meta,
+            }
+
+        oos_rmse = float(np.sqrt(np.mean(np.concatenate(all_sq_errs))))
+        oos_ic = float(np.nanmean(all_ics)) if all_ics else 0.0
+        oos_rank_ic = float(np.nanmean(all_rank_ics)) if all_rank_ics else 0.0
+        oos_ric_std = float(np.std(all_rank_ics)) if len(all_rank_ics) >= 2 else 0.0
+        oos_rank_icir = float(oos_rank_ic / oos_ric_std) if oos_ric_std > 1e-12 else 0.0
+        pos_folds = sum(1 for fm in fold_metrics if fm["oos_rank_ic"] > 0.0)
+        oos_fold_pos_ratio = float(pos_folds / len(fold_metrics))
+
+        return {
+            "oos_samples": int(total_oos_samples),
+            "oos_ic": round(oos_ic, 4),
+            "oos_rank_ic": round(oos_rank_ic, 4),
+            "oos_rank_icir": round(oos_rank_icir, 4),
+            "oos_rmse": round(oos_rmse, 4),
+            "oos_fold_positive_ratio": round(oos_fold_pos_ratio, 4),
+            "n_splits_used": int(len(fold_metrics)),
+            "purge_days": purge_d,
+            "embargo_days": embargo_d,
+            "fold_metrics": fold_metrics,
+            "ensemble_meta": self.ensemble_meta,
+        }
+
+    def get_expected_features(self) -> List[str]:
+        if self.ensemble_groups:
+            seen: set[str] = set()
+            ordered: List[str] = []
+            for g in self.ensemble_groups:
+                for col in g["features"]:
+                    if col not in seen:
+                        seen.add(col)
+                        ordered.append(col)
+            return ordered
+        if self.model is not None:
+            return list(self.model.feature_name())
+        return []
+
+    def predict(self, X: pd.DataFrame, dates: Optional[pd.Series] = None) -> np.ndarray:
+        if len(X) == 0:
+            return np.zeros(0, dtype=np.float64)
+        if self.ensemble_groups:
+            total_w = sum(float(g["weight"]) for g in self.ensemble_groups)
+            denom_w = total_w if total_w > 0.0 else 1.0
+            blended = np.zeros(len(X), dtype=np.float64)
+            date_key = pd.Series(dates).reset_index(drop=True) if dates is not None else None
+            use_date_group = bool(date_key is not None and date_key.nunique() > 1)
+            for g in self.ensemble_groups:
+                g_cols = g["features"]
+                X_g = pd.DataFrame(index=X.index)
+                for c in g_cols:
+                    X_g[c] = X[c] if c in X.columns else np.float32(np.nan)
+                boosters = g["boosters"]
+                raw_sum = np.zeros(len(X), dtype=np.float64)
+                for b in boosters:
+                    raw_sum += b.predict(X_g)
+                raw_mean = raw_sum / float(max(1, len(boosters)))
+                if use_date_group:
+                    r_g = pd.Series(raw_mean).groupby(date_key, sort=False).rank(pct=True).to_numpy(dtype=np.float64)
+                else:
+                    r_g = pd.Series(raw_mean).rank(pct=True).to_numpy(dtype=np.float64)
+                blended += (float(g["weight"]) / denom_w) * r_g
+            return blended
         if self.model is None:
             return np.zeros(len(X))
         return self.model.predict(X)
 
     def save(self, path: str):
+        if self.ensemble_groups:
+            payload = {
+                "format": ENSEMBLE_FORMAT_TAG,
+                "blend_method": "cross_sectional_rank_equal",
+                "seeds": list(self.ensemble_meta.get("seeds", [])),
+                "groups": [
+                    {
+                        "name": g["name"],
+                        "weight": float(g["weight"]),
+                        "features": list(g["features"]),
+                        "models": [b.model_to_string() for b in g["boosters"]],
+                    }
+                    for g in self.ensemble_groups
+                ],
+            }
+            tmp_path = f"{path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp_path, path)
+            return
         if self.model:
             self.model.save_model(path)
 
     def load(self, path: str):
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(64)
+        if head.lstrip().startswith("{"):
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            if isinstance(payload, dict) and payload.get("format") == ENSEMBLE_FORMAT_TAG:
+                loaded_groups: List[Dict[str, Any]] = []
+                for g in payload.get("groups", []):
+                    boosters = [lgb.Booster(model_str=m_str) for m_str in g.get("models", [])]
+                    if not boosters:
+                        raise ValueError(f"融合模型组 {g.get('name')} 缺少子模型权重")
+                    loaded_groups.append({
+                        "name": str(g.get("name", "group")),
+                        "weight": float(g.get("weight", 1.0)),
+                        "features": list(g.get("features", [])),
+                        "boosters": boosters,
+                    })
+                if not loaded_groups:
+                    raise ValueError("融合模型文件未包含任何有效特征组")
+                self.ensemble_groups = loaded_groups
+                self.model = loaded_groups[0]["boosters"][0]
+                self.ensemble_meta = {
+                    "format": ENSEMBLE_FORMAT_TAG,
+                    "blend_method": str(payload.get("blend_method", "cross_sectional_rank_equal")),
+                    "seeds": [int(s) for s in payload.get("seeds", [])],
+                    "groups": [
+                        {
+                            "name": g["name"],
+                            "weight": g["weight"],
+                            "n_features": len(g["features"]),
+                            "n_seeds": len(g["boosters"]),
+                            "num_trees": [b.num_trees() for b in g["boosters"]],
+                        }
+                        for g in self.ensemble_groups
+                    ],
+                }
+                return
+        self.ensemble_groups = []
+        self.ensemble_meta = {}
         self.model = lgb.Booster(model_file=path)
 
     def get_feature_importance(self) -> dict:
+        if self.ensemble_groups:
+            total_w = sum(float(g["weight"]) for g in self.ensemble_groups)
+            denom_w = total_w if total_w > 0.0 else 1.0
+            agg: Dict[str, float] = {}
+            for g in self.ensemble_groups:
+                boosters = g["boosters"]
+                if not boosters:
+                    continue
+                b_share = (float(g["weight"]) / denom_w) / float(len(boosters))
+                for b in boosters:
+                    names = b.feature_name()
+                    importances = b.feature_importance(importance_type="gain")
+                    tot = float(sum(importances)) if sum(importances) > 0 else 1.0
+                    for k, v in zip(names, importances):
+                        agg[k] = agg.get(k, 0.0) + b_share * float(v / tot)
+            res = {k: round(float(v), 4) for k, v in agg.items()}
+            return dict(sorted(res.items(), key=lambda x: x[1], reverse=True))
         if self.model is None:
             return {}
         names = self.model.feature_name()
@@ -336,6 +722,9 @@ class QuantLGBModel:
         return dict(sorted(res.items(), key=lambda x: x[1], reverse=True))
 
     def get_num_trees(self) -> int:
+        if self.ensemble_groups:
+            tree_counts = [b.num_trees() for g in self.ensemble_groups for b in g["boosters"]]
+            return int(round(float(np.mean(tree_counts)))) if tree_counts else 0
         if self.model is None:
             return 0
         return self.model.num_trees()

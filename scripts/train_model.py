@@ -332,6 +332,8 @@ def train_pipeline(
             purge_days=5,
             embargo_days=2,
             n_splits=4,
+            blend_method="tail_veto_hinge30",
+            blend_params={"tau": 0.30, "lambda": 2.0},
         )
     else:
         wf_metrics = model.train_walk_forward(X, y, dates=valid_dates, purge_days=5)
@@ -352,7 +354,7 @@ def train_pipeline(
 
     model.summary = {
         "status": "success",
-        "model_architecture": "Blend_50_50_V2_Accel_3seed" if use_ensemble else "single_lgb",
+        "model_architecture": "TailVeto_Hinge30_V2_Accel_3seed" if use_ensemble else "single_lgb",
         "ensemble_submodels": sum(len(g["boosters"]) for g in model.ensemble_groups) if model.is_ensemble else 1,
         "ensemble_meta": model.ensemble_meta,
         "objective": "huber",

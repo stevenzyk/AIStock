@@ -8,6 +8,104 @@ import numpy as np
 import pandas as pd
 
 ENSEMBLE_FORMAT_TAG = "aistock_lgb_ensemble_v1"
+DEFAULT_TAIL_VETO_PARAMS: Dict[str, float] = {"tau": 0.30, "lambda": 2.0}
+
+
+def _norm_ppf_approx(p: np.ndarray) -> np.ndarray:
+    """
+    Peter J. Acklam 标准正态分位函数有理逼近（纯 NumPy，零 scipy 依赖，|误差| < 1.15e-9）。
+    输入会被安全裁剪至 [1e-12, 1 - 1e-12] 防止溢出。
+    """
+    arr = np.asarray(p, dtype=np.float64)
+    out = np.full(arr.shape, np.nan, dtype=np.float64)
+    finite = np.isfinite(arr)
+    if not finite.any():
+        return out
+    pf = np.clip(arr[finite], 1e-12, 1.0 - 1e-12)
+    a = (-3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
+         1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00)
+    b = (-5.447609879822406e01, 1.615858368580409e02, -1.556989798598866e02,
+         6.680131188771972e01, -1.328068155288572e01)
+    c = (-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00,
+         -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00)
+    d = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e00,
+         3.754408661907416e00)
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    res = np.empty_like(pf)
+
+    m_low = pf < p_low
+    if m_low.any():
+        q = np.sqrt(-2.0 * np.log(pf[m_low]))
+        res[m_low] = (
+            (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        )
+    m_mid = (~m_low) & (pf <= p_high)
+    if m_mid.any():
+        q = pf[m_mid] - 0.5
+        r = q * q
+        res[m_mid] = (
+            (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
+            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+        )
+    m_high = pf > p_high
+    if m_high.any():
+        q = np.sqrt(-2.0 * np.log(1.0 - pf[m_high]))
+        res[m_high] = -(
+            (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        )
+    out[finite] = res
+    return out
+
+
+def _rank_pct_and_gauss(
+    raw_mean: np.ndarray,
+    date_key: Optional[pd.Series],
+    use_date_group: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    s = pd.Series(raw_mean, dtype=np.float64)
+    if use_date_group and date_key is not None:
+        g = s.groupby(date_key, sort=False)
+        r_pct = g.rank(pct=True).to_numpy(dtype=np.float64)
+        r_avg = g.rank(method="average").to_numpy(dtype=np.float64)
+        cnt = g.transform("count").clip(lower=1).to_numpy(dtype=np.float64)
+    else:
+        n = max(1, int(s.notna().sum()))
+        r_pct = s.rank(pct=True).to_numpy(dtype=np.float64)
+        r_avg = s.rank(method="average").to_numpy(dtype=np.float64)
+        cnt = np.full(len(s), float(n), dtype=np.float64)
+    u = np.clip((r_avg - 0.5) / cnt, 1e-6, 1.0 - 1e-6)
+    return r_pct, _norm_ppf_approx(u)
+
+
+def _blend_group_predictions(
+    group_raws: List[np.ndarray],
+    group_weights: List[float],
+    date_key: Optional[pd.Series],
+    use_date_group: bool,
+    blend_method: str,
+    blend_params: Optional[Dict[str, Any]] = None,
+) -> np.ndarray:
+    if not group_raws:
+        return np.zeros(0, dtype=np.float64)
+    n_len = len(group_raws[0])
+    if blend_method == "tail_veto_hinge30" and len(group_raws) >= 2:
+        bp = blend_params or {}
+        tau = float(bp.get("tau", DEFAULT_TAIL_VETO_PARAMS["tau"]))
+        lam = float(bp.get("lambda", DEFAULT_TAIL_VETO_PARAMS["lambda"]))
+        _, z_0 = _rank_pct_and_gauss(group_raws[0], date_key, use_date_group)
+        r_1, _ = _rank_pct_and_gauss(group_raws[1], date_key, use_date_group)
+        return z_0 - lam * np.maximum(0.0, tau - r_1)
+
+    total_w = sum(float(w) for w in group_weights)
+    denom_w = total_w if total_w > 0.0 else 1.0
+    blended = np.zeros(n_len, dtype=np.float64)
+    for raw_g, w_g in zip(group_raws, group_weights):
+        r_g, _ = _rank_pct_and_gauss(raw_g, date_key, use_date_group)
+        blended += (float(w_g) / denom_w) * r_g
+    return blended
 
 
 def _is_binary_01_series(s: pd.Series) -> bool:
@@ -344,11 +442,14 @@ class QuantLGBModel:
         train_ratio: float = 0.8,
         num_boost_round: int = 200,
         early_stopping_rounds: int = 50,
+        blend_method: str = "tail_veto_hinge30",
+        blend_params: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        单文件原子双特征组多种子截面 Rank 融合 Walk-Forward 训练（Option A: Blend_50_50_V2_Accel_3seed）：
-        - 每折按严格 Purge + Embargo 隔离带训练各特征组的多随机种子 Huber LightGBM，取组内均值后按交易日做截面百分位 Rank 加权融合；
-        - 最终按各组有效折 best_iteration 中位数在全样本上重训各组全部种子，封装为单一模型对象（原子 JSON 存储）。
+        单文件原子双特征组多种子融合 Walk-Forward 训练：
+        - 默认采用 P0-① 实证胜出的 `tail_veto_hinge30`（z_0 - lambda * max(0, tau - r_1)），
+          保留主组 V2 量价头部厚度，仅对辅组基本面加速后 30% 恶化股施加单边软惩罚；
+        - 同时保留 `cross_sectional_rank_equal` 以向后兼容旧版 50/50 均匀百分位融合。
         """
         if not feature_groups:
             raise ValueError("feature_groups 不能为空")
@@ -362,6 +463,15 @@ class QuantLGBModel:
         total_w = sum(g_w for _, g_w, _ in valid_groups)
         if total_w <= 0.0:
             raise ValueError("feature_groups 权重和必须为正数")
+
+        eff_blend_method = str(blend_method or "tail_veto_hinge30")
+        if eff_blend_method == "tail_veto_hinge30":
+            eff_blend_params: Dict[str, Any] = {
+                "tau": float((blend_params or {}).get("tau", DEFAULT_TAIL_VETO_PARAMS["tau"])),
+                "lambda": float((blend_params or {}).get("lambda", DEFAULT_TAIL_VETO_PARAMS["lambda"])),
+            }
+        else:
+            eff_blend_params = dict(blend_params or {})
 
         purge_d = max(0, int(purge_days))
         embargo_d = max(0, int(embargo_days))
@@ -421,8 +531,9 @@ class QuantLGBModel:
                 else self.min_child_samples
             )
 
-            blended_rank_va = np.zeros(len(y_va), dtype=np.float64)
             blended_raw_va = np.zeros(len(y_va), dtype=np.float64)
+            group_raws_va: List[np.ndarray] = []
+            group_weights_va: List[float] = []
             fold_best_iters: List[int] = []
 
             for g_name, g_weight, g_cols in valid_groups:
@@ -450,11 +561,17 @@ class QuantLGBModel:
                 p_va_g = p_va_sum / float(len(seed_tuple))
                 w_norm = g_weight / total_w
                 blended_raw_va += w_norm * p_va_g
-                if va_dates_ser.nunique() > 1:
-                    r_g = pd.Series(p_va_g).groupby(va_dates_ser, sort=False).rank(pct=True).to_numpy(dtype=np.float64)
-                else:
-                    r_g = pd.Series(p_va_g).rank(pct=True).to_numpy(dtype=np.float64)
-                blended_rank_va += w_norm * r_g
+                group_raws_va.append(p_va_g)
+                group_weights_va.append(g_weight)
+
+            blended_rank_va = _blend_group_predictions(
+                group_raws_va,
+                group_weights_va,
+                va_dates_ser,
+                bool(va_dates_ser.nunique() > 1),
+                eff_blend_method,
+                eff_blend_params,
+            )
 
             sq_err = (blended_raw_va - y_va_vals) ** 2
             fold_rmse = float(np.sqrt(np.mean(sq_err)))
@@ -535,7 +652,8 @@ class QuantLGBModel:
         self.model = self.ensemble_groups[0]["boosters"][0]
         self.ensemble_meta = {
             "format": ENSEMBLE_FORMAT_TAG,
-            "blend_method": "cross_sectional_rank_equal",
+            "blend_method": eff_blend_method,
+            "blend_params": eff_blend_params,
             "seeds": list(seed_tuple),
             "groups": [
                 {
@@ -604,11 +722,10 @@ class QuantLGBModel:
         if len(X) == 0:
             return np.zeros(0, dtype=np.float64)
         if self.ensemble_groups:
-            total_w = sum(float(g["weight"]) for g in self.ensemble_groups)
-            denom_w = total_w if total_w > 0.0 else 1.0
-            blended = np.zeros(len(X), dtype=np.float64)
             date_key = pd.Series(dates).reset_index(drop=True) if dates is not None else None
             use_date_group = bool(date_key is not None and date_key.nunique() > 1)
+            group_raws: List[np.ndarray] = []
+            group_weights: List[float] = []
             for g in self.ensemble_groups:
                 g_cols = g["features"]
                 X_g = pd.DataFrame(index=X.index)
@@ -618,13 +735,18 @@ class QuantLGBModel:
                 raw_sum = np.zeros(len(X), dtype=np.float64)
                 for b in boosters:
                     raw_sum += b.predict(X_g)
-                raw_mean = raw_sum / float(max(1, len(boosters)))
-                if use_date_group:
-                    r_g = pd.Series(raw_mean).groupby(date_key, sort=False).rank(pct=True).to_numpy(dtype=np.float64)
-                else:
-                    r_g = pd.Series(raw_mean).rank(pct=True).to_numpy(dtype=np.float64)
-                blended += (float(g["weight"]) / denom_w) * r_g
-            return blended
+                group_raws.append(raw_sum / float(max(1, len(boosters))))
+                group_weights.append(float(g["weight"]))
+            blend_method = str(self.ensemble_meta.get("blend_method", "cross_sectional_rank_equal"))
+            blend_params = self.ensemble_meta.get("blend_params") or {}
+            return _blend_group_predictions(
+                group_raws,
+                group_weights,
+                date_key,
+                use_date_group,
+                blend_method,
+                blend_params,
+            )
         if self.model is None:
             return np.zeros(len(X))
         return self.model.predict(X)
@@ -633,7 +755,8 @@ class QuantLGBModel:
         if self.ensemble_groups:
             payload = {
                 "format": ENSEMBLE_FORMAT_TAG,
-                "blend_method": "cross_sectional_rank_equal",
+                "blend_method": str(self.ensemble_meta.get("blend_method", "cross_sectional_rank_equal")),
+                "blend_params": dict(self.ensemble_meta.get("blend_params") or {}),
                 "seeds": list(self.ensemble_meta.get("seeds", [])),
                 "groups": [
                     {
@@ -678,6 +801,7 @@ class QuantLGBModel:
                 self.ensemble_meta = {
                     "format": ENSEMBLE_FORMAT_TAG,
                     "blend_method": str(payload.get("blend_method", "cross_sectional_rank_equal")),
+                    "blend_params": dict(payload.get("blend_params") or {}),
                     "seeds": [int(s) for s in payload.get("seeds", [])],
                     "groups": [
                         {

@@ -302,6 +302,7 @@ def test_lgb_ensemble_50_50_rank_save_load_and_multiday_predict(tmp_path):
         n_splits=4,
         num_boost_round=35,
         early_stopping_rounds=15,
+        blend_method="cross_sectional_rank_equal",
     )
     assert m.is_ensemble is True
     assert metrics["n_splits_used"] == 4
@@ -345,3 +346,64 @@ def test_lgb_ensemble_50_50_rank_save_load_and_multiday_predict(tmp_path):
         d_mask = (sub_multi["date"] == d).to_numpy()
         p_single_d = reloaded.predict(sub_multi.loc[d_mask, g2_cols])
         np.testing.assert_allclose(p_multi[d_mask], p_single_d, atol=1e-12)
+
+
+def test_lgb_ensemble_tail_veto_hinge30_and_acklam_ppf(tmp_path):
+    from scipy.stats import norm
+    from src.models.lgb_model import _norm_ppf_approx
+
+    probs = np.array([1e-5, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0 - 1e-5], dtype=np.float64)
+    np.testing.assert_allclose(_norm_ppf_approx(probs), norm.ppf(probs), atol=1e-7)
+
+    rng = np.random.default_rng(777)
+    dates_list = pd.date_range("2026-01-02", periods=90, freq="B").strftime("%Y-%m-%d").tolist()
+    rows = []
+    for d in dates_list:
+        for _ in range(15):
+            f1 = float(rng.normal())
+            f2 = float(rng.normal())
+            fa = float(rng.normal())
+            y = 0.02 * f1 - 0.01 * f2 + 0.015 * fa + float(rng.normal(0.0, 0.01))
+            rows.append((d, f1, f2, fa, y))
+    df_syn = pd.DataFrame(rows, columns=["date", "f1", "f2", "net_profit_growth_accel", "y"])
+    g1_cols = ["f1", "f2"]
+    g2_cols = ["f1", "f2", "net_profit_growth_accel"]
+
+    m = QuantLGBModel(objective="huber", huber_alpha=0.9, min_child_samples=10)
+    m.train_walk_forward_ensemble(
+        df_syn[g2_cols],
+        df_syn["y"],
+        df_syn["date"],
+        feature_groups=[("V2_base", 0.5, g1_cols), ("V3b_accel", 0.5, g2_cols)],
+        seeds=(42, 1024, 2026),
+        purge_days=5,
+        embargo_days=2,
+        n_splits=4,
+        num_boost_round=30,
+        early_stopping_rounds=10,
+    )
+    assert m.ensemble_meta["blend_method"] == "tail_veto_hinge30"
+    assert m.ensemble_meta["blend_params"] == {"tau": 0.30, "lambda": 2.0}
+
+    model_file = tmp_path / "lgb_veto.txt"
+    m.save(str(model_file))
+    reloaded = QuantLGBModel()
+    reloaded.load(str(model_file))
+    assert reloaded.ensemble_meta["blend_method"] == "tail_veto_hinge30"
+    assert reloaded.ensemble_meta["blend_params"] == {"tau": 0.30, "lambda": 2.0}
+
+    X_day = df_syn.loc[df_syn["date"] == dates_list[-1], g2_cols].reset_index(drop=True)
+    p_day = reloaded.predict(X_day)
+    g0_raw = np.mean([b.predict(X_day[g1_cols]) for b in reloaded.ensemble_groups[0]["boosters"]], axis=0)
+    g1_raw = np.mean([b.predict(X_day[g2_cols]) for b in reloaded.ensemble_groups[1]["boosters"]], axis=0)
+    n_d = len(X_day)
+    z0 = norm.ppf(np.clip((pd.Series(g0_raw).rank(method="average").to_numpy() - 0.5) / n_d, 1e-6, 1.0 - 1e-6))
+    r1 = pd.Series(g1_raw).rank(pct=True).to_numpy()
+    expected = z0 - 2.0 * np.maximum(0.0, 0.30 - r1)
+    np.testing.assert_allclose(p_day, expected, atol=1e-7)
+
+    sub_multi = df_syn[df_syn["date"].isin(dates_list[-3:])].reset_index(drop=True)
+    p_multi = reloaded.predict(sub_multi[g2_cols], dates=sub_multi["date"])
+    for d in dates_list[-3:]:
+        d_mask = (sub_multi["date"] == d).to_numpy()
+        np.testing.assert_allclose(p_multi[d_mask], reloaded.predict(sub_multi.loc[d_mask, g2_cols]), atol=1e-12)

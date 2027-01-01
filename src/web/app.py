@@ -831,18 +831,52 @@ with tab1:
                 st.session_state["watchlist_feedback"] = ("info", "ℹ️ 观察池为空，请先录入观察股。")
                 st.rerun()
             else:
-                with st.spinner("正在低内存流式计算观察股 A~D 评级与狙击买点..."):
-                    from src.execution.watchlist import update_watchlist_ratings as _upd_wl_rate
+                with st.spinner("正在执行 24h 舆情排雷并计算观察股 A~D 评级与狙击买点..."):
+                    from src.execution.watchlist import (
+                        update_watchlist_ratings as _upd_wl_rate,
+                        update_watchlist_risk_notes as _upd_wl_risk_btn,
+                    )
+                    from src.risk.intelligence_client import fetch_stock_intelligence_bundle as _fetch_wl_intel
+                    from src.risk.sentiment import apply_risk_override as _apply_wl_ov
                     from src.risk.watchlist_advisor import evaluate_watchlist_ratings as _eval_wl_rate
 
-                    wl_ev = _eval_wl_rate(watchlist_items=wl_items, settings=settings)
+                    wl_targets = [
+                        {"code": str(wc).split(".")[0].zfill(6), "name": str(wit.get("name") or wc)}
+                        for wc, wit in wl_items.items()
+                    ]
+                    intel_err_msg = ""
+                    try:
+                        ev_wl = _fetch_wl_intel(wl_targets, timeout=6.0)
+                    except Exception as exc:
+                        ev_wl = {"status": "FETCH_FAILED", "items": [], "errors": [str(exc)], "sources_used": []}
+                        intel_err_msg = str(exc)
+
+                    r_by_c = None
+                    if ev_wl.get("status") != "FETCH_FAILED":
+                        ov_wl = _apply_wl_ov(candidates=wl_targets, news_evidence=ev_wl, db_path=None)
+                        r_by_c = {
+                            str(r.get("code", "")).split(".")[0].zfill(6): r
+                            for r in (ov_wl.get("candidates") or [])
+                            if isinstance(r, dict) and r.get("code")
+                        }
+                        _upd_wl_risk_btn(r_by_c, settings=settings)
+                    elif not intel_err_msg:
+                        intel_err_msg = "；".join(str(e) for e in (ev_wl.get("errors") or [])[:2]) or "数据源不可用"
+
+                    wl_ev = _eval_wl_rate(watchlist_items=wl_items, risk_by_code=r_by_c, settings=settings)
                     _upd_wl_rate(wl_ev.get("ratings") or {}, settings=settings)
                     promo_cnt = len(wl_ev.get("promoted_to_a") or [])
-                    st.session_state["watchlist_feedback"] = (
-                        "success",
-                        f"✅ 已完成 {len(wl_ev.get('ratings') or {})} 只观察股评级更新"
-                        + (f"（其中 {promo_cnt} 只达到 🟢A级，手动评估不重复推送飞书）。" if promo_cnt > 0 else "。"),
-                    )
+                    promo_txt = f"（其中 {promo_cnt} 只达到 🟢A级，手动评估不重复推送飞书）" if promo_cnt > 0 else ""
+                    if ev_wl.get("status") == "FETCH_FAILED":
+                        st.session_state["watchlist_feedback"] = (
+                            "warning",
+                            f"⚠️ 已更新 {len(wl_ev.get('ratings') or {})} 只观察股评级{promo_txt}，但 24h 舆情拉取失败：{intel_err_msg}",
+                        )
+                    else:
+                        st.session_state["watchlist_feedback"] = (
+                            "success",
+                            f"✅ 已完成 {len(wl_ev.get('ratings') or {})} 只观察股评级与 24h 舆情排雷更新{promo_txt}。",
+                        )
                     st.rerun()
 
     if wl_items:
@@ -869,15 +903,17 @@ with tab1:
             if adm_r is not None and adm_t and adm_p is not None:
                 rank_lbl = f"合规#{adm_r}/{adm_t} (前{float(adm_p)*100:.1f}%)"
             elif m_rank is not None and m_pct is not None:
-                rank_lbl = f"#{m_rank} (前{float(m_pct)*100:.1f}%)"
+                rank_lbl = f"全市场#{m_rank} (未入合规/前{float(m_pct)*100:.1f}%)"
             elif m_rank is not None:
-                rank_lbl = f"#{m_rank}"
+                rank_lbl = f"全市场#{m_rank} (未入合规)"
             else:
                 rank_lbl = "-"
             mt_v = wit.get("midterm_score")
             mt_lbl = f"{float(mt_v):.0f}/100" if mt_v is not None else "-"
             ib_val = wit.get("ideal_buy")
             sl_val = wit.get("stop_loss")
+            advice_full = str(wit.get("advice") or wit.get("note") or "-")
+            advice_compact = advice_full.replace("股价>30元(超5万小资金精细分仓上限)", "超¥30上限")
             wl_rows.append({
                 "代码": str(wc),
                 "名称": str(wit.get("name") or wc),
@@ -892,9 +928,29 @@ with tab1:
                 "狙击买点": f"¥{float(ib_val):.2f}" if ib_val is not None and float(ib_val) > 0 else "-",
                 "止损参考": f"¥{float(sl_val):.2f}" if sl_val is not None and float(sl_val) > 0 else "-",
                 "最新舆情": r_lbl,
-                "操作建议": str(wit.get("advice") or wit.get("note") or "-"),
+                "操作建议": advice_compact,
             })
-        st.dataframe(pd.DataFrame(wl_rows).astype(str), use_container_width=True, hide_index=True)
+        st.dataframe(
+            pd.DataFrame(wl_rows).astype(str),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "代码": st.column_config.TextColumn("代码", width="small"),
+                "名称": st.column_config.TextColumn("名称", width="medium"),
+                "行业": st.column_config.TextColumn("行业", width="medium"),
+                "来源": st.column_config.TextColumn("来源", width="small"),
+                "评级": st.column_config.TextColumn("评级", width="small"),
+                "中线评分": st.column_config.TextColumn("中线评分", width="small"),
+                "模型排名": st.column_config.TextColumn("模型排名", width="medium"),
+                "参考价": st.column_config.TextColumn("参考价", width="small"),
+                "最新价": st.column_config.TextColumn("最新价", width="small"),
+                "观察涨跌": st.column_config.TextColumn("观察涨跌", width="small"),
+                "狙击买点": st.column_config.TextColumn("狙击买点", width="small"),
+                "止损参考": st.column_config.TextColumn("止损参考", width="small"),
+                "最新舆情": st.column_config.TextColumn("最新舆情", width="small"),
+                "操作建议": st.column_config.TextColumn("操作建议", width="large"),
+            },
+        )
 
         with st.expander("🔍 观察股评级与买点详情透视（门禁 / 趋势资金 / 完整理由）", expanded=False):
             for wc, wit in wl_items.items():
@@ -929,6 +985,12 @@ with tab1:
                     f"{sb_line}次选买点: `{sec_t}` | 止盈目标: `{tp_t}` | 盈亏比: `{rr_t}` | "
                     f"理由: {reason_str} | 评估时间: `{wit.get('rated_at') or '-'}`"
                 )
+                advice_detail = str(wit.get("advice") or wit.get("note") or "").strip()
+                intel_detail = str(wit.get("latest_risk_summary") or "").strip()
+                if advice_detail:
+                    st.caption(f"完整操作建议: {advice_detail}")
+                if intel_detail:
+                    st.caption(f"最新舆情详情: {intel_detail}（更新于 `{wit.get('risk_updated_at') or '-'}`）")
                 if wit.get("price_cap_hint"):
                     st.caption(str(wit["price_cap_hint"]))
                 if wit.get("chip_warning"):

@@ -8,6 +8,12 @@ from src.config import get_settings
 
 _ST_NAME_RE = re.compile(r"(?:ST|\*ST|退|PT)", re.IGNORECASE)
 _ALLOWED_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003", "300", "301")
+_FINANCIAL_DEBT_EXEMPT_INDUSTRIES = frozenset({"银行", "非银金融"})
+
+
+def _is_financial_debt_exempt(industry: Any) -> bool:
+    """银行/非银金融行业因吸收存款与金融负债结构固有高负债率，豁免通用 70% 上限。"""
+    return str(industry or "").strip() in _FINANCIAL_DEBT_EXEMPT_INDUSTRIES
 
 
 def get_stock_board(code: str) -> str:
@@ -88,7 +94,7 @@ def _gate_masks(df: pd.DataFrame, settings=None) -> Dict[str, pd.Series]:
     else:
         g5 = pd.Series(False, index=idx)
 
-    # 门禁 6: 资产负债率 <= 70%
+    # 门禁 6: 资产负债率 <= 70%（银行/非银金融行业豁免）
     if "debt_to_assets" in df.columns:
         debt = pd.to_numeric(df["debt_to_assets"], errors="coerce")
         g6 = (debt <= settings.MAX_DEBT_RATIO) if not strict_fin else (debt.notna() & (debt <= settings.MAX_DEBT_RATIO))
@@ -96,6 +102,8 @@ def _gate_masks(df: pd.DataFrame, settings=None) -> Dict[str, pd.Series]:
             g6 = g6.fillna(True)
     else:
         g6 = pd.Series(not strict_fin, index=idx)
+    if "industry" in df.columns:
+        g6 = g6 | df["industry"].apply(_is_financial_debt_exempt)
 
     # 门禁 7: 商誉占净资产 <= 30%
     if "goodwill_to_net_assets" in df.columns:
@@ -259,9 +267,15 @@ def check_hard_filters(row: Dict[str, Any], settings=None) -> Dict[str, Any]:
         amp = float(amp_raw)
         _add("5日极端振幅", "amplitude_5d_rank_pct", "> 0.05", round(amp, 3), "pass" if amp > 0.05 else "fail", "" if amp > 0.05 else "近5日振幅前5%过热")
 
-    # 6. 资产负债率
+    # 6. 资产负债率（银行/非银金融行业豁免 70% 上限）
     debt_raw = row.get("debt_to_assets")
-    if debt_raw is None or pd.isna(debt_raw):
+    if _is_financial_debt_exempt(row.get("industry")):
+        try:
+            dv_disp = round(float(debt_raw), 3) if debt_raw is not None and not pd.isna(debt_raw) else None
+        except (TypeError, ValueError):
+            dv_disp = None
+        _add("资产负债率", "debt_to_assets", "金融业豁免", dv_disp, "pass", "银行/非银金融行业固有高负债，豁免70%上限")
+    elif debt_raw is None or pd.isna(debt_raw):
         _add("资产负债率", "debt_to_assets", f"<= {settings.MAX_DEBT_RATIO}", None, "missing" if strict_fin else "pass", "缺少资产负债率" if strict_fin else "")
     else:
         dv = float(debt_raw)

@@ -590,3 +590,35 @@ def test_daemon_intraday_heartbeat_wires_watchlist_and_persists_state(monkeypatc
     assert any("盘中持仓巡检播报" in t for t in titles_2)
     assert load_watchlist(settings)["items"]["300450"]["intraday_sniper_state"] == "INVALIDATED_CHASE"
     assert read_json_safe(settings.LIVE_PORTFOLIO_FILE, {})["positions"] == {}
+
+
+def test_watchlist_bank_stock_not_penalized_by_debt_gate(monkeypatch, tmp_path):
+    settings = _patch_dirs(monkeypatch, tmp_path)
+    up_closes = [42.0 + i * 0.08 for i in range(35)]
+    hist = _make_hist("600036", up_closes, close_strong=True)
+    wl_items = {
+        "600036": {"code": "600036", "name": "招商银行", "industry": "银行", "watch_price": up_closes[-1], "current_price": up_closes[-1]},
+    }
+    cand = _base_candidate(
+        "600036",
+        rank=5214,
+        price=up_closes[-1],
+        industry="银行",
+        debt_to_assets=0.91,
+        roe_ttm="12.0%",
+        np_growth="+2.3%",
+        cashflow_to_assets=0.02,
+    )
+    ev = evaluate_watchlist_ratings(
+        watchlist_items=wl_items,
+        candidates=[cand],
+        history_df=hist,
+        settings=settings,
+        cb_status={"freeze_buying": False, "market_light": {"light": "GREEN"}},
+        data_dir="",
+        finance_dir="",
+    )
+    r = ev["ratings"]["600036"]
+    assert r["grade"] in ("A", "B"), f"Expected healthy bank not to be penalized to D, got {r}"
+    assert "质量门禁全过" in r["gate_summary"]
+    assert "股价>30元" in r["price_cap_hint"]

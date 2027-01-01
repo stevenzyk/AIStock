@@ -166,6 +166,12 @@ def _compute_tail_tech_map(df_hist: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
             "breakout_20d_pct": breakout_20d_pct,
             "bar_count": int(len(closes)),
         }
+        if "change_pct" in grp.columns:
+            chg_tail = pd.to_numeric(grp["change_pct"], errors="coerce").tail(5).dropna()
+        else:
+            chg_tail = closes.pct_change().mul(100.0).tail(5).dropna()
+        if not chg_tail.empty:
+            rec["min_ret_5d"] = round(float(chg_tail.min()), 2)
         if "volume" in grp.columns:
             vol_v = _safe_float(grp["volume"].iloc[-1])
             if vol_v is not None:
@@ -419,7 +425,7 @@ def evaluate_watchlist_ratings(
             if g_name == "股价上限":
                 if g_stat == "fail" or cur_price > max_price:
                     price_over_cap = True
-            elif g_stat == "fail":
+            elif g_stat == "fail" or (g_name == "低价困境排雷" and g_stat == "missing"):
                 r_txt = str(chk.get("reason") or g_name)
                 hard_quality_fails.append(f"{g_name}({r_txt})")
 

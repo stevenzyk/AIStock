@@ -43,7 +43,7 @@ def _hydrate_check_ticker_row(clean_chk: str, candidates: list, settings) -> dic
     gate_fields = (
         "price", "amount_20d_rank_pct", "list_days", "amplitude_5d_rank_pct",
         "debt_to_assets", "goodwill_to_net_assets", "cashflow_to_assets", "is_st",
-        "is_consecutive_down_limit", "is_consecutive_loss", "volume",
+        "is_consecutive_down_limit", "is_consecutive_loss", "volume", "roe", "min_ret_5d",
     )
     needs_hydration = matched is None or any(row.get(k) is None for k in gate_fields)
     if not needs_hydration:
@@ -1391,10 +1391,11 @@ with tab3:
 
     waterfall_data = read_json_safe(os.path.join(settings.PORTFOLIO_DIR, "filter_waterfall.json"), None)
     if waterfall_data and waterfall_data.get("stages"):
-        with st.expander(f"🔎 10 重准入门禁淘汰漏斗 (总样本 {waterfall_data.get('total', 0)} -> 合格 {waterfall_data.get('admitted', 0)})", expanded=False):
+        n_stages = len(waterfall_data["stages"])
+        with st.expander(f"🔎 {n_stages} 重准入门禁淘汰漏斗 (总样本 {waterfall_data.get('total', 0)} -> 合格 {waterfall_data.get('admitted', 0)})", expanded=False):
             st.dataframe(pd.DataFrame(waterfall_data["stages"]), use_container_width=True, hide_index=True)
 
-    with st.expander("🩺 单股 Check-Ticker 10 门禁无短路体检仪", expanded=False):
+    with st.expander("🩺 单股 Check-Ticker 12 门禁无短路体检仪", expanded=False):
         col_chk1, col_chk2 = st.columns([2, 1])
         with col_chk1:
             chk_code_input = st.text_input("输入 6 位 A 股代码体检", value="", placeholder="例如: 300001", key="check_ticker_code")

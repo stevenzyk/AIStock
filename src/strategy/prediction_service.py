@@ -41,7 +41,7 @@ def _load_codes_tail_for_chip_flow(
     code_col = "code" if "code" in avail else ("代码" if "代码" in avail else None)
     if code_col is None:
         return pd.DataFrame()
-    wanted = [c for c in (code_col, "date", "high", "low", "close", "volume", "turn") if c in avail]
+    wanted = [c for c in (code_col, "date", "high", "low", "close", "volume", "turn", "change_pct") if c in avail]
     parts: List[pd.DataFrame] = []
     for batch in pf.iter_batches(batch_size=_PARQUET_STREAM_BATCH, columns=wanted):
         chunk = batch.to_pandas()
@@ -173,6 +173,19 @@ def _enrich_panel_gate_metrics(df_market: pd.DataFrame) -> pd.DataFrame:
             down = pct <= -0.095
         df["is_consecutive_down_limit"] = (
             down.groupby(df["_code"], sort=False).rolling(3, min_periods=3).sum().droplevel(0).fillna(0.0) >= 3.0
+        )
+
+    if "min_ret_5d" not in df.columns:
+        if "change_pct" in df.columns:
+            chg_s = pd.to_numeric(df["change_pct"], errors="coerce")
+        else:
+            chg_s = df.groupby("_code", sort=False)["close"].pct_change() * 100.0
+        df["min_ret_5d"] = (
+            chg_s.groupby(df["_code"], sort=False)
+            .rolling(5, min_periods=1)
+            .min()
+            .droplevel(0)
+            .astype(np.float32)
         )
 
     return df.drop(columns=["_code", "_amt_20", "_amp_5"], errors="ignore")
@@ -323,6 +336,18 @@ def run_cross_sectional_prediction(
                     down = pct <= -0.095
                 batch_df["is_consecutive_down_limit"] = (
                     down.groupby(batch_df["code"], sort=False).rolling(3, min_periods=3).sum().droplevel(0).fillna(0.0) >= 3.0
+                )
+            if "min_ret_5d" not in batch_df.columns:
+                if "change_pct" in batch_df.columns:
+                    chg_b = pd.to_numeric(batch_df["change_pct"], errors="coerce")
+                else:
+                    chg_b = batch_df.groupby("code", sort=False)["close"].pct_change() * 100.0
+                batch_df["min_ret_5d"] = (
+                    chg_b.groupby(batch_df["code"], sort=False)
+                    .rolling(5, min_periods=1)
+                    .min()
+                    .droplevel(0)
+                    .astype(np.float32)
                 )
 
         if has_date and "close" in batch_df.columns:
@@ -502,12 +527,26 @@ def run_cross_sectional_prediction(
         sniper = compute_sniper_plan(row_dict, stop_loss_pct=settings.STOP_LOSS_THRESHOLD, max_bias_ma5_pct=max_bias)
         res_tags = compute_strategy_resonance_tags(row_dict)
 
+        min_p = float(getattr(settings, "MIN_PRICE_LIMIT", 2.0))
+        low_roe_lim = float(getattr(settings, "LOW_PRICE_ROE_CHECK_LIMIT", 3.0))
+        main_crash_thr = float(getattr(settings, "CRASH_BAR_5D_MAIN_PCT", -9.5))
+        chi_crash_thr = float(getattr(settings, "CRASH_BAR_5D_CHINEXT_PCT", -11.5))
+        crash_thr = chi_crash_thr if str(code).startswith(("300", "301", "688")) else main_crash_thr
+        mr5_val = row.get("min_ret_5d", np.nan)
+
         status = ""
         if not is_admitted:
             if board in ("科创板", "北交所"):
                 status = f"⛔ {board}标的拦截 (需50万门槛)"
             elif price > settings.MAX_PRICE_LIMIT:
                 status = f"⛔ 单价超过 {settings.MAX_PRICE_LIMIT}元门禁拦截"
+            elif pd.notna(price) and float(price) < min_p:
+                status = f"⛔ 低价面值风险拦截 ({float(price):.2f}元 < {min_p:.1f}元)"
+            elif pd.notna(price) and float(price) < low_roe_lim and (pd.isna(roe_val) or float(roe_val) <= 0.0):
+                roe_txt = "缺失" if pd.isna(roe_val) else f"{float(roe_val):.2f}%"
+                status = f"⛔ 低价亏损拦截 ({float(price):.2f}元, ROE={roe_txt})"
+            elif pd.notna(mr5_val) and float(mr5_val) <= crash_thr:
+                status = f"⛔ 5日单日巨阴拦截 ({float(mr5_val):.2f}% <= {crash_thr:.1f}%)"
             elif pd.notna(debt_val) and float(debt_val) > settings.MAX_DEBT_RATIO:
                 status = f"⛔ 通达信财务初筛剔除 (负债率>{int(settings.MAX_DEBT_RATIO*100)}%)"
             elif pd.notna(cfa_val) and float(cfa_val) < min_cfa:
@@ -550,11 +589,13 @@ def run_cross_sectional_prediction(
                 "industry": ind,
                 "score": round(score, 4),
                 "price": round(price, 2),
+                "roe": _opt_float(roe_val, 2),
                 "roe_ttm": f"{float(roe_val):.1f}%" if pd.notna(roe_val) else "缺失",
                 "np_growth": f"{float(growth_val):+.1f}%" if pd.notna(growth_val) else "缺失",
                 "amount_20d_rank_pct": _opt_float(row.get("amount_20d_rank_pct"), 4),
                 "list_days": int(float(ld_raw)) if ld_raw is not None and pd.notna(ld_raw) else None,
                 "amplitude_5d_rank_pct": _opt_float(row.get("amplitude_5d_rank_pct"), 4),
+                "min_ret_5d": _opt_float(mr5_val, 2),
                 "debt_to_assets": _opt_float(debt_val, 4),
                 "goodwill_to_net_assets": _opt_float(row.get("goodwill_to_net_assets"), 4),
                 "cashflow_to_assets": _opt_float(cfa_val, 4),

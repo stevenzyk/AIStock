@@ -67,7 +67,7 @@ def test_universe_strict_missing_financials_st_name_and_suspended(monkeypatch):
     waterfall = hard_filter_waterfall(df)
     assert waterfall["total"] == 4
     assert waterfall["admitted"] == 1
-    assert len(waterfall["stages"]) == 10
+    assert len(waterfall["stages"]) == 12
 
     diag = check_hard_filters({"code": "300013", "name": "缺财报股", "price": 12.0, "amount_20d_rank_pct": 0.4, "list_days": 400, "amplitude_5d_rank_pct": 0.5, "volume": 1000.0})
     assert diag["passed"] is False
@@ -106,3 +106,54 @@ def test_financial_sector_exempt_from_debt_ratio_gate():
     assert d_mfg["passed"] is False
     mfg_debt_chk = next(c for c in d_mfg["checks"] if c["field"] == "debt_to_assets")
     assert mfg_debt_chk["status"] == "fail"
+
+
+def test_low_price_tiered_and_crash_bar_5d_gates():
+    from src.strategy.universe import check_hard_filters
+
+    base = {
+        "amount_20d_rank_pct": 0.4,
+        "list_days": 500,
+        "is_st": False,
+        "amplitude_5d_rank_pct": 0.5,
+        "is_consecutive_down_limit": False,
+        "volume": 10000.0,
+        "amount": 100000.0,
+        "debt_to_assets": 0.40,
+        "goodwill_to_net_assets": 0.05,
+        "is_consecutive_loss": False,
+    }
+    df = pd.DataFrame([
+        {**base, "code": "000517", "name": "荣安地产", "price": 1.32, "roe": 10.0, "min_ret_5d": -3.0},
+        {**base, "code": "600111", "name": "低价亏损", "price": 2.50, "roe": -2.0, "min_ret_5d": -3.0},
+        {**base, "code": "600112", "name": "低价缺ROE", "price": 2.50, "roe": None, "min_ret_5d": -3.0},
+        {**base, "code": "600113", "name": "低价盈利", "price": 2.50, "roe": 6.5, "min_ret_5d": -3.0},
+        {**base, "code": "600114", "name": "中价微亏放行", "price": 12.0, "roe": -5.0, "min_ret_5d": -3.0},
+        {**base, "code": "600115", "name": "主板巨阴拦", "price": 12.0, "roe": 8.0, "min_ret_5d": -9.8},
+        {**base, "code": "600116", "name": "主板正常", "price": 12.0, "roe": 8.0, "min_ret_5d": -9.0},
+        {**base, "code": "300553", "name": "集智股份", "price": 27.18, "roe": 0.96, "min_ret_5d": -16.58},
+        {**base, "code": "300554", "name": "创业板正常", "price": 18.0, "roe": 5.0, "min_ret_5d": -10.5},
+        {**base, "code": "600117", "name": "缺min_ret_5d中性", "price": 10.0, "roe": 5.0, "min_ret_5d": None},
+    ])
+    admitted = apply_universe_admission_gates(df)
+    assert set(admitted["code"].tolist()) == {"600113", "600114", "600116", "300554", "600117"}
+
+    # Check-Ticker 区分“股价上限”与“低价困境排雷”及“5日单日巨阴”
+    d_high = check_hard_filters({**base, "code": "601088", "name": "中国神华", "price": 52.49, "roe": 12.0, "min_ret_5d": -1.5})
+    high_map = {c["gate"]: c["status"] for c in d_high["checks"]}
+    assert high_map["股价上限"] == "fail"
+    assert high_map["低价困境排雷"] == "pass"
+
+    d_penny = check_hard_filters({**base, "code": "000517", "name": "荣安地产", "price": 1.32, "roe": -5.08, "min_ret_5d": -6.16})
+    penny_map = {c["gate"]: c["status"] for c in d_penny["checks"]}
+    assert penny_map["股价上限"] == "pass"
+    assert penny_map["低价困境排雷"] == "fail"
+
+    d_crash = check_hard_filters({**base, "code": "300553", "name": "集智股份", "price": 27.18, "roe": 0.96, "min_ret_5d": -16.58})
+    crash_chk = next(c for c in d_crash["checks"] if c["gate"] == "5日单日巨阴")
+    assert crash_chk["status"] == "fail"
+    assert "-16.58%" in crash_chk["reason"]
+
+    d_na_mr5 = check_hard_filters({**base, "code": "600117", "name": "缺min_ret_5d中性", "price": 10.0, "roe": 5.0})
+    na_chk = next(c for c in d_na_mr5["checks"] if c["gate"] == "5日单日巨阴")
+    assert na_chk["status"] == "pass"

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+import numpy as np
 import pandas as pd
 
 from src.config import get_settings
@@ -14,6 +15,27 @@ _FINANCIAL_DEBT_EXEMPT_INDUSTRIES = frozenset({"银行", "非银金融"})
 def _is_financial_debt_exempt(industry: Any) -> bool:
     """银行/非银金融行业因吸收存款与金融负债结构固有高负债率，豁免通用 70% 上限。"""
     return str(industry or "").strip() in _FINANCIAL_DEBT_EXEMPT_INDUSTRIES
+
+
+def _is_chinext_or_star(code: Any) -> bool:
+    """创业板/科创板 20% 涨跌幅板块标识。"""
+    clean = str(code or "").split(".")[0].strip()
+    return clean.startswith(("300", "301", "688"))
+
+
+def _parse_optional_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        cleaned = val.strip().replace("%", "").replace("+", "")
+        if not cleaned or cleaned in ("缺失", "-", "None", "nan", "NaN"):
+            return None
+        val = cleaned
+    try:
+        f = float(val)
+        return f if np.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def get_stock_board(code: str) -> str:
@@ -56,6 +78,17 @@ def _gate_masks(df: pd.DataFrame, settings=None) -> Dict[str, pd.Series]:
     price_col = pd.to_numeric(df.get("price", df.get("close")), errors="coerce")
     g1 = price_col.notna() & (price_col > 0.0) & (price_col <= settings.MAX_PRICE_LIMIT)
 
+    # 门禁 1b: 分层低价困境排雷（S9: <2.0 元硬拦截；2.0~3.0 元须 ROE > 0）
+    min_p = float(getattr(settings, "MIN_PRICE_LIMIT", 2.0))
+    low_roe_lim = float(getattr(settings, "LOW_PRICE_ROE_CHECK_LIMIT", 3.0))
+    ge_min = price_col.notna() & (price_col >= min_p)
+    if "roe" in df.columns:
+        roe_s = pd.to_numeric(df["roe"], errors="coerce")
+        roe_pos = roe_s.notna() & (roe_s > 0.0)
+    else:
+        roe_pos = pd.Series(False, index=idx)
+    g_low_price = ge_min & ((price_col >= low_roe_lim) | roe_pos)
+
     # 门禁 2: 流动性末位淘汰（剔除近 20 日日均成交额后 15%，缺失不放行）
     if "amount_20d_rank_pct" in df.columns:
         amt_rank = pd.to_numeric(df["amount_20d_rank_pct"], errors="coerce")
@@ -94,6 +127,16 @@ def _gate_masks(df: pd.DataFrame, settings=None) -> Dict[str, pd.Series]:
     else:
         g5 = pd.Series(False, index=idx)
 
+    # 门禁 5b: 近 5 日单日巨阴拦截（主板 <= -9.5% / 创业板 <= -11.5%，缺失中性放行）
+    main_crash_thr = float(getattr(settings, "CRASH_BAR_5D_MAIN_PCT", -9.5))
+    chi_crash_thr = float(getattr(settings, "CRASH_BAR_5D_CHINEXT_PCT", -11.5))
+    if "min_ret_5d" in df.columns:
+        mr5 = pd.to_numeric(df["min_ret_5d"], errors="coerce")
+        thr_arr = np.where(codes.str.startswith(("300", "301", "688")), chi_crash_thr, main_crash_thr)
+        g_crash5 = mr5.isna() | (mr5 > thr_arr)
+    else:
+        g_crash5 = pd.Series(True, index=idx)
+
     # 门禁 6: 资产负债率 <= 70%（银行/非银金融行业豁免）
     if "debt_to_assets" in df.columns:
         debt = pd.to_numeric(df["debt_to_assets"], errors="coerce")
@@ -131,10 +174,12 @@ def _gate_masks(df: pd.DataFrame, settings=None) -> Dict[str, pd.Series]:
     return {
         "board_gate": g0,
         "price_gate": g1,
+        "low_price_distress_gate": g_low_price,
         "liquidity_gate": g2,
         "list_days_gate": g3,
         "risk_status_gate": g4,
         "amplitude_gate": g5,
+        "crash_bar_5d_gate": g_crash5,
         "debt_ratio_gate": g6,
         "goodwill_gate": g7,
         "consecutive_loss_gate": g8,
@@ -220,6 +265,27 @@ def check_hard_filters(row: Dict[str, Any], settings=None) -> Dict[str, Any]:
         p_ok = 0 < p_val <= settings.MAX_PRICE_LIMIT
         _add("股价上限", "price", f"<= {settings.MAX_PRICE_LIMIT}", round(p_val, 2), "pass" if p_ok else "fail", "" if p_ok else f"超上限 {settings.MAX_PRICE_LIMIT}")
 
+    # 1b. 分层低价困境排雷 (S9)
+    min_p = float(getattr(settings, "MIN_PRICE_LIMIT", 2.0))
+    low_roe_lim = float(getattr(settings, "LOW_PRICE_ROE_CHECK_LIMIT", 3.0))
+    lp_thr = f">= {min_p:.1f}元 ({min_p:.1f}~{low_roe_lim:.1f}元需ROE>0)"
+    if p_val is None or pd.isna(p_val):
+        _add("低价困境排雷", "low_price_distress", lp_thr, None, "missing", "缺少现价")
+    elif p_val < min_p:
+        _add("低价困境排雷", "low_price_distress", lp_thr, round(p_val, 2), "fail", f"低价面值风险({p_val:.2f}元 < {min_p:.1f}元)")
+    elif p_val < low_roe_lim:
+        roe_v = _parse_optional_float(row.get("roe"))
+        if roe_v is None:
+            roe_v = _parse_optional_float(row.get("roe_ttm"))
+        if roe_v is None:
+            _add("低价困境排雷", "low_price_distress", lp_thr, round(p_val, 2), "missing", f"低价区({p_val:.2f}元<{low_roe_lim:.1f}元)缺ROE")
+        elif roe_v <= 0.0:
+            _add("低价困境排雷", "low_price_distress", lp_thr, f"{p_val:.2f}元/ROE={roe_v:.2f}%", "fail", f"低价亏损股({p_val:.2f}元, ROE={roe_v:.2f}%<=0)")
+        else:
+            _add("低价困境排雷", "low_price_distress", lp_thr, f"{p_val:.2f}元/ROE={roe_v:.2f}%", "pass", f"低价盈利放行(ROE={roe_v:.2f}%>0)")
+    else:
+        _add("低价困境排雷", "low_price_distress", lp_thr, round(p_val, 2), "pass", "")
+
     # 2. 流动性末位淘汰
     liq_raw = row.get("amount_20d_rank_pct")
     if liq_raw is None or pd.isna(liq_raw):
@@ -266,6 +332,18 @@ def check_hard_filters(row: Dict[str, Any], settings=None) -> Dict[str, Any]:
     else:
         amp = float(amp_raw)
         _add("5日极端振幅", "amplitude_5d_rank_pct", "> 0.05", round(amp, 3), "pass" if amp > 0.05 else "fail", "" if amp > 0.05 else "近5日振幅前5%过热")
+
+    # 5b. 近5日单日巨阴拦截（缺失中性放行）
+    main_crash_thr = float(getattr(settings, "CRASH_BAR_5D_MAIN_PCT", -9.5))
+    chi_crash_thr = float(getattr(settings, "CRASH_BAR_5D_CHINEXT_PCT", -11.5))
+    crash_thr = chi_crash_thr if _is_chinext_or_star(code) else main_crash_thr
+    mr5_v = _parse_optional_float(row.get("min_ret_5d"))
+    if mr5_v is None:
+        _add("5日单日巨阴", "min_ret_5d", f"> {crash_thr:.1f}%", None, "pass", "缺失(中性放行)")
+    elif mr5_v <= crash_thr:
+        _add("5日单日巨阴", "min_ret_5d", f"> {crash_thr:.1f}%", round(mr5_v, 2), "fail", f"近5日现单日巨阴({mr5_v:.2f}% <= {crash_thr:.1f}%)")
+    else:
+        _add("5日单日巨阴", "min_ret_5d", f"> {crash_thr:.1f}%", round(mr5_v, 2), "pass", "")
 
     # 6. 资产负债率（银行/非银金融行业豁免 70% 上限）
     debt_raw = row.get("debt_to_assets")

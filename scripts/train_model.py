@@ -315,13 +315,14 @@ def train_pipeline(
     if len(X) == 0:
         raise ValueError("❌ 训练特征矩阵有效样本行为 0，无法训练模型！")
 
-    # 4. Walk-Forward + Huber 回归训练（Option A: 50/50 V2 + V3b_accel 3-seed 单文件原子融合）
+    # 4. Walk-Forward + Huber 回归训练（P1_1c 双盾: V2_L2 主排 + Accel_L2 业绩盾 + V2_TrueHuber 技术盾）
     t_start = time.time()
     model = QuantLGBModel(objective="huber", huber_alpha=huber_alpha)
     if use_ensemble:
         feature_groups = [
-            ("V2_41", 0.5, v2_cols),
-            ("V3b_accel_42", 0.5, keep_cols),
+            ("V2_41", 0.50, v2_cols, "raw"),
+            ("V3b_accel_42", 0.25, keep_cols, "raw"),
+            ("V2_TrueHuber_41", 0.25, v2_cols, "cs_zscore"),
         ]
         wf_metrics = model.train_walk_forward_ensemble(
             X,
@@ -332,8 +333,8 @@ def train_pipeline(
             purge_days=5,
             embargo_days=2,
             n_splits=4,
-            blend_method="tail_veto_hinge30",
-            blend_params={"tau": 0.30, "lambda": 2.0},
+            blend_method="dual_tail_veto",
+            blend_params={"tau1": 0.30, "lambda1": 1.5, "tau2": 0.30, "lambda2": 1.5},
         )
     else:
         wf_metrics = model.train_walk_forward(X, y, dates=valid_dates, purge_days=5)
@@ -354,7 +355,7 @@ def train_pipeline(
 
     model.summary = {
         "status": "success",
-        "model_architecture": "TailVeto_Hinge30_V2_Accel_3seed" if use_ensemble else "single_lgb",
+        "model_architecture": "DualShield_Accel_TH_V2_3seed" if use_ensemble else "single_lgb",
         "ensemble_submodels": sum(len(g["boosters"]) for g in model.ensemble_groups) if model.is_ensemble else 1,
         "ensemble_meta": model.ensemble_meta,
         "objective": "huber",

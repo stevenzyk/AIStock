@@ -9,6 +9,23 @@ import pandas as pd
 
 ENSEMBLE_FORMAT_TAG = "aistock_lgb_ensemble_v1"
 DEFAULT_TAIL_VETO_PARAMS: Dict[str, float] = {"tau": 0.30, "lambda": 2.0}
+DEFAULT_DUAL_TAIL_VETO_PARAMS: Dict[str, float] = {
+    "tau1": 0.30,
+    "lambda1": 1.5,
+    "tau2": 0.30,
+    "lambda2": 1.5,
+}
+
+
+def _cs_zscore_target(y: pd.Series, dates: pd.Series, clip_val: float = 5.0) -> pd.Series:
+    """日内截面 Z-Score 标签标准化（激活 huber_alpha=0.9 作为尾部避雷盾，保持原索引对齐）。"""
+    y_num = pd.to_numeric(y, errors="coerce").astype(np.float64)
+    d_key = pd.Series(pd.Series(dates).to_numpy(), index=y.index)
+    g = y_num.groupby(d_key, sort=False)
+    mean_d = g.transform("mean")
+    std_d = g.transform("std")
+    z = (y_num - mean_d) / std_d.where(std_d > 1e-12)
+    return z.clip(-float(clip_val), float(clip_val)).astype(np.float32)
 
 
 def _norm_ppf_approx(p: np.ndarray) -> np.ndarray:
@@ -91,6 +108,16 @@ def _blend_group_predictions(
     if not group_raws:
         return np.zeros(0, dtype=np.float64)
     n_len = len(group_raws[0])
+    if blend_method == "dual_tail_veto" and len(group_raws) >= 3:
+        bp = blend_params or {}
+        tau1 = float(bp.get("tau1", DEFAULT_DUAL_TAIL_VETO_PARAMS["tau1"]))
+        lam1 = float(bp.get("lambda1", DEFAULT_DUAL_TAIL_VETO_PARAMS["lambda1"]))
+        tau2 = float(bp.get("tau2", DEFAULT_DUAL_TAIL_VETO_PARAMS["tau2"]))
+        lam2 = float(bp.get("lambda2", DEFAULT_DUAL_TAIL_VETO_PARAMS["lambda2"]))
+        _, z_0 = _rank_pct_and_gauss(group_raws[0], date_key, use_date_group)
+        r_1, _ = _rank_pct_and_gauss(group_raws[1], date_key, use_date_group)
+        r_2, _ = _rank_pct_and_gauss(group_raws[2], date_key, use_date_group)
+        return z_0 - lam1 * np.maximum(0.0, tau1 - r_1) - lam2 * np.maximum(0.0, tau2 - r_2)
     if blend_method == "tail_veto_hinge30" and len(group_raws) >= 2:
         bp = blend_params or {}
         tau = float(bp.get("tau", DEFAULT_TAIL_VETO_PARAMS["tau"]))
@@ -453,25 +480,40 @@ class QuantLGBModel:
         """
         if not feature_groups:
             raise ValueError("feature_groups 不能为空")
-        valid_groups = [
-            (str(g_name), float(g_weight), list(g_cols))
-            for g_name, g_weight, g_cols in feature_groups
-            if len(g_cols) > 0
-        ]
+        valid_groups: List[tuple[str, float, List[str], str]] = []
+        for g_item in feature_groups:
+            if len(g_item) >= 4:
+                g_name, g_weight, g_cols, g_tmode = g_item[0], g_item[1], g_item[2], str(g_item[3] or "raw")
+            else:
+                g_name, g_weight, g_cols = g_item[0], g_item[1], g_item[2]
+                g_tmode = "raw"
+            if len(g_cols) > 0:
+                valid_groups.append((str(g_name), float(g_weight), list(g_cols), g_tmode))
         if not valid_groups:
             raise ValueError("feature_groups 中无有效特征列")
-        total_w = sum(g_w for _, g_w, _ in valid_groups)
+        total_w = sum(g_w for _, g_w, _, _ in valid_groups)
         if total_w <= 0.0:
             raise ValueError("feature_groups 权重和必须为正数")
 
         eff_blend_method = str(blend_method or "tail_veto_hinge30")
-        if eff_blend_method == "tail_veto_hinge30":
+        if eff_blend_method == "dual_tail_veto":
             eff_blend_params: Dict[str, Any] = {
+                "tau1": float((blend_params or {}).get("tau1", DEFAULT_DUAL_TAIL_VETO_PARAMS["tau1"])),
+                "lambda1": float((blend_params or {}).get("lambda1", DEFAULT_DUAL_TAIL_VETO_PARAMS["lambda1"])),
+                "tau2": float((blend_params or {}).get("tau2", DEFAULT_DUAL_TAIL_VETO_PARAMS["tau2"])),
+                "lambda2": float((blend_params or {}).get("lambda2", DEFAULT_DUAL_TAIL_VETO_PARAMS["lambda2"])),
+            }
+        elif eff_blend_method == "tail_veto_hinge30":
+            eff_blend_params = {
                 "tau": float((blend_params or {}).get("tau", DEFAULT_TAIL_VETO_PARAMS["tau"])),
                 "lambda": float((blend_params or {}).get("lambda", DEFAULT_TAIL_VETO_PARAMS["lambda"])),
             }
         else:
             eff_blend_params = dict(blend_params or {})
+
+        y_zscore: Optional[pd.Series] = None
+        if any(g_tmode == "cs_zscore" for _, _, _, g_tmode in valid_groups):
+            y_zscore = _cs_zscore_target(y, pd.Series(pd.Series(dates).to_numpy(), index=y.index), clip_val=5.0)
 
         purge_d = max(0, int(purge_days))
         embargo_d = max(0, int(embargo_days))
@@ -504,7 +546,7 @@ class QuantLGBModel:
                         continue
                     splits.append((train_end_idx, val_start_idx, val_end_idx))
 
-        group_best_iters: Dict[str, List[int]] = {g_name: [] for g_name, _, _ in valid_groups}
+        group_best_iters: Dict[str, List[int]] = {g_name: [] for g_name, _, _, _ in valid_groups}
         all_ics: List[float] = []
         all_rank_ics: List[float] = []
         all_sq_errs: List[np.ndarray] = []
@@ -532,15 +574,19 @@ class QuantLGBModel:
             )
 
             blended_raw_va = np.zeros(len(y_va), dtype=np.float64)
+            raw_w_total = 0.0
             group_raws_va: List[np.ndarray] = []
             group_weights_va: List[float] = []
             fold_best_iters: List[int] = []
 
-            for g_name, g_weight, g_cols in valid_groups:
+            for g_name, g_weight, g_cols, g_tmode in valid_groups:
+                y_g = y_zscore if (g_tmode == "cs_zscore" and y_zscore is not None) else y
+                y_tr_g = y_g.loc[train_mask]
+                y_va_g = y_g.loc[valid_mask]
                 X_tr_g = X.loc[train_mask, g_cols]
                 X_va_g = X.loc[valid_mask, g_cols]
-                ds_tr = lgb.Dataset(X_tr_g, label=y_tr, free_raw_data=False)
-                ds_va = lgb.Dataset(X_va_g, label=y_va, reference=ds_tr, free_raw_data=False)
+                ds_tr = lgb.Dataset(X_tr_g, label=y_tr_g, free_raw_data=False)
+                ds_va = lgb.Dataset(X_va_g, label=y_va_g, reference=ds_tr, free_raw_data=False)
                 p_va_sum = np.zeros(len(y_va), dtype=np.float64)
                 for sd in seed_tuple:
                     params_s = self._build_params(eff_min_child, seed=sd)
@@ -559,10 +605,16 @@ class QuantLGBModel:
                     del booster
                 del ds_tr, ds_va
                 p_va_g = p_va_sum / float(len(seed_tuple))
-                w_norm = g_weight / total_w
-                blended_raw_va += w_norm * p_va_g
+                if g_tmode == "raw":
+                    blended_raw_va += g_weight * p_va_g
+                    raw_w_total += g_weight
                 group_raws_va.append(p_va_g)
                 group_weights_va.append(g_weight)
+
+            if raw_w_total > 0.0:
+                blended_raw_va = blended_raw_va / raw_w_total
+            elif group_raws_va:
+                blended_raw_va = np.mean(group_raws_va, axis=0)
 
             blended_rank_va = _blend_group_predictions(
                 group_raws_va,
@@ -625,10 +677,11 @@ class QuantLGBModel:
             else self.min_child_samples
         )
         trained_groups: List[Dict[str, Any]] = []
-        for g_name, g_weight, g_cols in valid_groups:
+        for g_name, g_weight, g_cols, g_tmode in valid_groups:
+            y_full_g = y_zscore if (g_tmode == "cs_zscore" and y_zscore is not None) else y
             iters_g = group_best_iters[g_name]
             final_rounds_g = max(20, min(int(np.median(iters_g)) if iters_g else min(100, num_boost_round), 100))
-            ds_full = lgb.Dataset(X[g_cols], label=y, free_raw_data=False)
+            ds_full = lgb.Dataset(X[g_cols], label=y_full_g, free_raw_data=False)
             boosters_g: List[lgb.Booster] = []
             for sd in seed_tuple:
                 params_s = self._build_params(eff_min_child_full, seed=sd)
@@ -644,6 +697,7 @@ class QuantLGBModel:
             trained_groups.append({
                 "name": g_name,
                 "weight": float(g_weight),
+                "target_mode": g_tmode,
                 "features": list(g_cols),
                 "boosters": boosters_g,
             })
@@ -659,6 +713,7 @@ class QuantLGBModel:
                 {
                     "name": g["name"],
                     "weight": g["weight"],
+                    "target_mode": g.get("target_mode", "raw"),
                     "n_features": len(g["features"]),
                     "n_seeds": len(g["boosters"]),
                     "num_trees": [b.num_trees() for b in g["boosters"]],
@@ -762,6 +817,7 @@ class QuantLGBModel:
                     {
                         "name": g["name"],
                         "weight": float(g["weight"]),
+                        "target_mode": str(g.get("target_mode", "raw")),
                         "features": list(g["features"]),
                         "models": [b.model_to_string() for b in g["boosters"]],
                     }
@@ -791,6 +847,7 @@ class QuantLGBModel:
                     loaded_groups.append({
                         "name": str(g.get("name", "group")),
                         "weight": float(g.get("weight", 1.0)),
+                        "target_mode": str(g.get("target_mode", "raw")),
                         "features": list(g.get("features", [])),
                         "boosters": boosters,
                     })
@@ -807,6 +864,7 @@ class QuantLGBModel:
                         {
                             "name": g["name"],
                             "weight": g["weight"],
+                            "target_mode": g.get("target_mode", "raw"),
                             "n_features": len(g["features"]),
                             "n_seeds": len(g["boosters"]),
                             "num_trees": [b.num_trees() for b in g["boosters"]],

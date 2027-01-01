@@ -407,3 +407,84 @@ def test_lgb_ensemble_tail_veto_hinge30_and_acklam_ppf(tmp_path):
     for d in dates_list[-3:]:
         d_mask = (sub_multi["date"] == d).to_numpy()
         np.testing.assert_allclose(p_multi[d_mask], reloaded.predict(sub_multi.loc[d_mask, g2_cols]), atol=1e-12)
+
+
+def test_lgb_ensemble_dual_tail_veto_and_cs_zscore(tmp_path):
+    import json
+    from scipy.stats import norm
+
+    rng = np.random.default_rng(2027)
+    dates_list = pd.date_range("2026-01-02", periods=90, freq="B").strftime("%Y-%m-%d").tolist()
+    rows = []
+    for d in dates_list:
+        for _ in range(15):
+            f1 = float(rng.normal())
+            f2 = float(rng.normal())
+            fa = float(rng.normal())
+            y = 0.02 * f1 - 0.01 * f2 + 0.015 * fa + float(rng.normal(0.0, 0.01))
+            rows.append((d, f1, f2, fa, y))
+    df_syn = pd.DataFrame(rows, columns=["date", "f1", "f2", "net_profit_growth_accel", "y"])
+    g1_cols = ["f1", "f2"]
+    g2_cols = ["f1", "f2", "net_profit_growth_accel"]
+
+    m = QuantLGBModel(objective="huber", huber_alpha=0.9, min_child_samples=10)
+    metrics = m.train_walk_forward_ensemble(
+        df_syn[g2_cols],
+        df_syn["y"],
+        df_syn["date"],
+        feature_groups=[
+            ("V2_base", 0.50, g1_cols, "raw"),
+            ("V3b_accel", 0.25, g2_cols, "raw"),
+            ("V2_TrueHuber", 0.25, g1_cols, "cs_zscore"),
+        ],
+        seeds=(42, 1024, 2026),
+        purge_days=5,
+        embargo_days=2,
+        n_splits=4,
+        num_boost_round=30,
+        early_stopping_rounds=10,
+        blend_method="dual_tail_veto",
+        blend_params={"tau1": 0.30, "lambda1": 1.5, "tau2": 0.30, "lambda2": 1.5},
+    )
+    assert m.is_ensemble is True
+    assert metrics["n_splits_used"] == 4
+    assert metrics["oos_fold_positive_ratio"] == 1.0
+    assert m.ensemble_meta["blend_method"] == "dual_tail_veto"
+    assert m.ensemble_meta["blend_params"] == {"tau1": 0.30, "lambda1": 1.5, "tau2": 0.30, "lambda2": 1.5}
+    assert len(m.ensemble_groups) == 3
+    assert sum(len(g["boosters"]) for g in m.ensemble_groups) == 9
+    assert m.ensemble_groups[2]["target_mode"] == "cs_zscore"
+
+    model_file = tmp_path / "lgb_dual.txt"
+    m.save(str(model_file))
+    payload = json.loads(model_file.read_text(encoding="utf-8"))
+    assert payload["format"] == "aistock_lgb_ensemble_v1"
+    assert payload["blend_method"] == "dual_tail_veto"
+    assert len(payload["groups"]) == 3
+    assert sum(len(g["models"]) for g in payload["groups"]) == 9
+    assert payload["groups"][2]["target_mode"] == "cs_zscore"
+
+    reloaded = QuantLGBModel()
+    reloaded.load(str(model_file))
+    assert reloaded.is_ensemble is True
+    assert reloaded.get_expected_features() == g2_cols
+    assert reloaded.ensemble_meta["blend_method"] == "dual_tail_veto"
+    assert reloaded.ensemble_meta["groups"][2]["target_mode"] == "cs_zscore"
+
+    X_day = df_syn.loc[df_syn["date"] == dates_list[-1], g2_cols].reset_index(drop=True)
+    p_day = reloaded.predict(X_day)
+    g0_raw = np.mean([b.predict(X_day[g1_cols]) for b in reloaded.ensemble_groups[0]["boosters"]], axis=0)
+    g1_raw = np.mean([b.predict(X_day[g2_cols]) for b in reloaded.ensemble_groups[1]["boosters"]], axis=0)
+    g2_raw = np.mean([b.predict(X_day[g1_cols]) for b in reloaded.ensemble_groups[2]["boosters"]], axis=0)
+    n_d = len(X_day)
+    z0 = norm.ppf(np.clip((pd.Series(g0_raw).rank(method="average").to_numpy() - 0.5) / n_d, 1e-6, 1.0 - 1e-6))
+    r1 = pd.Series(g1_raw).rank(pct=True).to_numpy()
+    r2 = pd.Series(g2_raw).rank(pct=True).to_numpy()
+    expected = z0 - 1.5 * np.maximum(0.0, 0.30 - r1) - 1.5 * np.maximum(0.0, 0.30 - r2)
+    np.testing.assert_allclose(p_day, expected, atol=1e-7)
+
+    sub_multi = df_syn[df_syn["date"].isin(dates_list[-3:])].reset_index(drop=True)
+    p_multi = reloaded.predict(sub_multi[g2_cols], dates=sub_multi["date"])
+    for d in dates_list[-3:]:
+        d_mask = (sub_multi["date"] == d).to_numpy()
+        np.testing.assert_allclose(p_multi[d_mask], reloaded.predict(sub_multi.loc[d_mask, g2_cols]), atol=1e-12)

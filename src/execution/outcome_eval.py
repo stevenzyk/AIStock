@@ -187,10 +187,15 @@ def evaluate_signal_outcomes(
             continue
 
         idx_matches = grp.index[grp["date"] == sig_date].tolist()
-        if not idx_matches:
-            continue
-        i0 = idx_matches[0]
-        i_entry = i0 if entry_anchor == "same_open" else i0 + 1
+        if idx_matches:
+            i0 = idx_matches[0]
+            i_entry = i0 if entry_anchor == "same_open" else i0 + 1
+        else:
+            # 非交易日（周末/节假日）信号：锚定至信号日后首个交易日开盘
+            future_matches = grp.index[grp["date"] > sig_date].tolist()
+            if not future_matches:
+                continue
+            i_entry = future_matches[0]
         if i_entry >= len(grp):
             continue
 

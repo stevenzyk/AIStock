@@ -974,5 +974,32 @@ def test_outcome_eval_wired_into_rebalance_freeze_and_eod(monkeypatch, tmp_path)
         assert filled is not None
 
 
+def test_evaluate_signal_outcomes_weekend_signal_date():
+    """验证周末/非交易日信号在 same_open 与 next_open 下均锚定至首个后续交易日开盘，超界未来日期不回填。"""
+    import pandas as pd
+    from src.execution.outcome_eval import evaluate_signal_outcomes
+
+    kline = pd.DataFrame([
+        {"date": "2027-01-04", "code": "000612", "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2},
+        {"date": "2027-01-05", "code": "000612", "open": 10.2, "high": 10.8, "low": 10.0, "close": 10.6},
+        {"date": "2027-01-06", "code": "000612", "open": 10.6, "high": 11.0, "low": 10.4, "close": 10.9},
+        {"date": "2027-01-07", "code": "000612", "open": 10.9, "high": 11.2, "low": 10.7, "close": 11.0},
+        {"date": "2027-01-08", "code": "000612", "open": 11.0, "high": 11.5, "low": 10.8, "close": 11.4},
+    ])
+    sigs = pd.DataFrame([
+        {"signal_date": "2027-01-02", "code": "000612", "name": "焦作万方", "score": 0.1, "rank": 1, "action": "BUY"},
+        {"signal_date": "2027-01-15", "code": "000612", "name": "焦作万方", "score": 0.1, "rank": 1, "action": "BUY"},
+    ])
+    for anchor in ("same_open", "next_open"):
+        res = evaluate_signal_outcomes(sigs, kline, db_path=None, entry_anchor=anchor)
+        assert res["evaluated_count"] == 1
+        rec = res["records"][0]
+        assert rec["signal_date"] == "2027-01-02"
+        assert rec["entry_price"] == 10.0
+        assert rec["ret_t1"] == round((10.2 - 10.0) / 10.0, 4)
+        assert rec["ret_t5"] == round((11.4 - 10.0) / 10.0, 4)
+        assert rec["mae_t5"] == round((9.8 - 10.0) / 10.0, 4)
+
+
 
 

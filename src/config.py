@@ -95,6 +95,7 @@ class Settings:
         self.BUFFER_KEEP_TOP = int(os.getenv("BUFFER_KEEP_TOP", "8"))
         self.BUFFER_DROP_TOP = int(os.getenv("BUFFER_DROP_TOP", "15"))
         self.MAX_PRICE_LIMIT = float(os.getenv("MAX_PRICE_LIMIT", "30.0"))
+        self.ALLOW_CHINEXT = _parse_bool(os.getenv("ALLOW_CHINEXT", "false"), default=False)
         self.MIN_PRICE_LIMIT = float(os.getenv("MIN_PRICE_LIMIT", "2.0"))
         self.LOW_PRICE_ROE_CHECK_LIMIT = float(os.getenv("LOW_PRICE_ROE_CHECK_LIMIT", "3.0"))
         self.CRASH_BAR_5D_MAIN_PCT = float(os.getenv("CRASH_BAR_5D_MAIN_PCT", "-9.5"))

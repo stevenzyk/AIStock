@@ -415,8 +415,9 @@ def evaluate_watchlist_ratings(
             row["price"] = cur_price
             row["close"] = cur_price
 
-        # 10 项门禁无短路体检：股价上限仅提示，绝不判 D
+        # 12 项门禁无短路体检：股价上限与主线禁买创业板仅作提示，绝不将自选白马判 D
         diag = check_hard_filters(row, settings=s)
+        allow_chi = bool(getattr(s, "ALLOW_CHINEXT", False))
         price_over_cap = False
         hard_quality_fails: List[str] = []
         for chk in diag.get("checks") or []:
@@ -425,6 +426,8 @@ def evaluate_watchlist_ratings(
             if g_name == "股价上限":
                 if g_stat == "fail" or cur_price > max_price:
                     price_over_cap = True
+            elif g_name == "板块准入" and board == "创业板" and not allow_chi:
+                continue
             elif g_stat == "fail" or (g_name == "低价困境排雷" and g_stat == "missing"):
                 r_txt = str(chk.get("reason") or g_name)
                 hard_quality_fails.append(f"{g_name}({r_txt})")

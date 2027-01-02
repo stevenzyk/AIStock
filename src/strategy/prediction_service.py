@@ -538,6 +538,8 @@ def run_cross_sectional_prediction(
         if not is_admitted:
             if board in ("科创板", "北交所"):
                 status = f"⛔ {board}标的拦截 (需50万门槛)"
+            elif board == "创业板" and not bool(getattr(settings, "ALLOW_CHINEXT", False)):
+                status = "⛔ 创业板暂未开启准入 (仅沪深主板)"
             elif price > settings.MAX_PRICE_LIMIT:
                 status = f"⛔ 单价超过 {settings.MAX_PRICE_LIMIT}元门禁拦截"
             elif pd.notna(price) and float(price) < min_p:

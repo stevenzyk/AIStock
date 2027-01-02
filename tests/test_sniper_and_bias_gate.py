@@ -70,6 +70,7 @@ def test_buffer_zone_full_mode_margin_and_industry_inheritance():
 def test_prediction_service_skips_overheated_bias_and_cascades_industry(tmp_path, monkeypatch):
     import os
     settings = get_settings()
+    monkeypatch.setattr(settings, "ALLOW_CHINEXT", True)
     monkeypatch.setattr(settings, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(settings, "STORAGE_DIR", str(tmp_path / "storage"))
     monkeypatch.setattr(settings, "PORTFOLIO_DIR", str(tmp_path / "storage" / "portfolio"))
@@ -170,6 +171,7 @@ def test_prediction_service_trims_120d_cloud_panel_and_preserves_list_days(tmp_p
     import src.strategy.prediction_service as pred_mod
 
     settings = get_settings()
+    monkeypatch.setattr(settings, "ALLOW_CHINEXT", True)
     monkeypatch.setattr(settings, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(settings, "STORAGE_DIR", str(tmp_path / "storage"))
     monkeypatch.setattr(settings, "PORTFOLIO_DIR", str(tmp_path / "storage" / "portfolio"))
@@ -249,6 +251,7 @@ def test_prediction_service_batched_vs_single_batch_equivalence(tmp_path, monkey
     import src.strategy.prediction_service as pred_mod
 
     settings = get_settings()
+    monkeypatch.setattr(settings, "ALLOW_CHINEXT", True)
     monkeypatch.setattr(settings, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(settings, "STORAGE_DIR", str(tmp_path / "storage"))
     monkeypatch.setattr(settings, "PORTFOLIO_DIR", str(tmp_path / "storage" / "portfolio"))

@@ -27,6 +27,9 @@ MODEL_EXCLUDED_RAW_SCALE_COLS = (
     "intraday_ret_20d",
     "overnight_minus_intraday_20d",
     "cpv_corr_20d",
+    # P2 5年真实 T+1 实证：换手率特征在全市场池显著恶化实盘年化与回撤且存在历史/云端分布漂移，默认排除出训练（特征表仍保留供诊断）
+    "turn_ma5",
+    "turn_ratio_20d",
 )
 
 # Option A (Blend_50_50_V2_Accel_3seed) 第二子模型组在 41 维 V2 基准之上额外引入的干净 PIT 边际加速特征

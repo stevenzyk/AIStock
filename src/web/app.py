@@ -1139,6 +1139,11 @@ with tab2:
         with col_c1:
             st.markdown("##### 🎯 选股与事前准入约束")
             cfg_price_limit = st.slider("单票股价上限 (Price <= X 元)", min_value=15.0, max_value=60.0, value=float(settings.MAX_PRICE_LIMIT), step=1.0, help="收紧至30.0元以保证24,500元可精细拆分8~16手整手买入")
+            cfg_allow_chinext = st.checkbox(
+                "允许创业板 (300/301) 准入主线选股 (ALLOW_CHINEXT)",
+                value=bool(getattr(settings, "ALLOW_CHINEXT", False)),
+                help="默认关闭（仅准入沪深 10cm 主板）；5 年真实 T+1 实证显示仅主板夏普与回撤明显更优",
+            )
             cfg_target_pos = st.radio("持仓标的数量", [2, 1], index=0 if settings.TARGET_POSITIONS == 2 else 1, horizontal=True, help="5万元本金严格优先持有2只，单票突破2万元免除免5佣金惩罚")
             cfg_sw_exclusion = st.checkbox("强制开启申万一级行业互斥 (One-Stock-Per-Industry)", value=True, help="Top-1选定后，Top-2强制剔除同一行业候选股")
             cfg_stop_loss = st.number_input("个股刚性硬止损阈值 (%)", min_value=-20.0, max_value=-2.0, value=round(float(settings.STOP_LOSS_THRESHOLD * 100), 2), step=0.5) / 100.0
@@ -1191,6 +1196,7 @@ with tab2:
         if save_cfg_btn:
             settings.save_env_updates({
                 "MAX_PRICE_LIMIT": cfg_price_limit,
+                "ALLOW_CHINEXT": bool(cfg_allow_chinext),
                 "TARGET_POSITIONS": cfg_target_pos,
                 "STOP_LOSS_THRESHOLD": round(cfg_stop_loss, 4),
                 "MAX_BIAS_MA5_PCT": float(cfg_max_bias),

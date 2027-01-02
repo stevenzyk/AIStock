@@ -44,6 +44,8 @@ def test_alpha158_v2_dimensionless_features_and_excluded_cols():
         "intraday_ret_20d",
         "overnight_minus_intraday_20d",
         "cpv_corr_20d",
+        "turn_ma5",
+        "turn_ratio_20d",
     ):
         assert ex_col in MODEL_EXCLUDED_RAW_SCALE_COLS
     assert "net_profit_growth_accel" in MODEL_ENSEMBLE_ACCEL_EXTRA_COLS

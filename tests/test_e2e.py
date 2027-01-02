@@ -7,26 +7,27 @@ from src.risk.monitor import evaluate_stop_loss_action
 from src.scheduler.daemon import QuantDaemon
 
 def test_full_pipeline_flow(tmp_path):
-    # 1. 构造全市场候选标的截面 (含财务字段与超限标的)
+    # 1. 构造全市场候选标的截面 (含财务字段、创业板与超限标的，验证默认仅沪深主板准入)
     df = pd.DataFrame([
-        {"code": "300001", "name": "个股A", "price": 24.50, "industry": "电力设备", "amount_20d_rank_pct": 0.5, "list_days": 300, "is_st": False, "amplitude_5d_rank_pct": 0.5, "is_consecutive_down_limit": False, "debt_to_assets": 0.45, "goodwill_to_net_assets": 0.10, "is_consecutive_loss": False, "score": 0.85},
-        {"code": "300002", "name": "个股B", "price": 20.00, "industry": "电力设备", "amount_20d_rank_pct": 0.5, "list_days": 300, "is_st": False, "amplitude_5d_rank_pct": 0.5, "is_consecutive_down_limit": False, "debt_to_assets": 0.50, "goodwill_to_net_assets": 0.15, "is_consecutive_loss": False, "score": 0.82}, # 同行业排他
+        {"code": "600001", "name": "个股A", "price": 24.50, "industry": "电力设备", "amount_20d_rank_pct": 0.5, "list_days": 300, "is_st": False, "amplitude_5d_rank_pct": 0.5, "is_consecutive_down_limit": False, "debt_to_assets": 0.45, "goodwill_to_net_assets": 0.10, "is_consecutive_loss": False, "score": 0.85},
+        {"code": "600002", "name": "个股B", "price": 20.00, "industry": "电力设备", "amount_20d_rank_pct": 0.5, "list_days": 300, "is_st": False, "amplitude_5d_rank_pct": 0.5, "is_consecutive_down_limit": False, "debt_to_assets": 0.50, "goodwill_to_net_assets": 0.15, "is_consecutive_loss": False, "score": 0.82}, # 同行业排他
         {"code": "600003", "name": "个股C", "price": 12.00, "industry": "医药生物", "amount_20d_rank_pct": 0.5, "list_days": 300, "is_st": False, "amplitude_5d_rank_pct": 0.5, "is_consecutive_down_limit": False, "debt_to_assets": 0.35, "goodwill_to_net_assets": 0.05, "is_consecutive_loss": False, "score": 0.78},
+        {"code": "300001", "name": "创业板D", "price": 22.00, "industry": "计算机", "amount_20d_rank_pct": 0.5, "list_days": 300, "is_st": False, "amplitude_5d_rank_pct": 0.5, "is_consecutive_down_limit": False, "debt_to_assets": 0.35, "goodwill_to_net_assets": 0.05, "is_consecutive_loss": False, "score": 0.91}, # 默认 ALLOW_CHINEXT=false 拦截
         {"code": "600004", "name": "高价股D", "price": 32.00, "industry": "电子", "amount_20d_rank_pct": 0.5, "list_days": 300, "is_st": False, "amplitude_5d_rank_pct": 0.5, "is_consecutive_down_limit": False, "score": 0.90}, # > 30元被硬门禁拦截
         {"code": "600005", "name": "高负债股E", "price": 15.00, "industry": "电子", "amount_20d_rank_pct": 0.5, "list_days": 300, "is_st": False, "amplitude_5d_rank_pct": 0.5, "is_consecutive_down_limit": False, "debt_to_assets": 0.85, "score": 0.88}, # 资产负债率>70%被财务门禁拦截
     ])
     
-    # 2. 事前五重硬过滤与财务质地初筛 (FR-02 v5)
+    # 2. 事前 12 重硬过滤与财务质地初筛 (默认仅沪深主板)
     qualified = apply_universe_admission_gates(df)
     assert len(qualified) == 3
-    assert set(qualified["code"]) == {"300001", "300002", "600003"}
+    assert set(qualified["code"]) == {"600001", "600002", "600003"}
     
     # 3. 申万一级行业互斥选择 Top-2
     candidates = qualified.to_dict(orient="records")
     chosen = select_top_candidates_with_industry_exclusion(candidates, n=2)
     assert len(chosen) == 2
-    assert chosen[0]["code"] == "300001"
-    assert chosen[1]["code"] == "600003" # 成功排除同属电力设备的 300002
+    assert chosen[0]["code"] == "600001"
+    assert chosen[1]["code"] == "600003" # 成功排除同属电力设备的 600002
     
     # 4. 5万元切分资金与整手计算 (优先2只，整手向下取整)
     alloc = allocate_positions(total_cash=50000.0, target_count=2, candidates=chosen)
@@ -35,7 +36,7 @@ def test_full_pipeline_flow(tmp_path):
     assert alloc["orders"][1]["shares"] == 2000
     
     # 5. 风控检验
-    risk = evaluate_stop_loss_action("300001", cost_price=24.50, current_price=22.0, available_shares=1000, total_shares=1000)
+    risk = evaluate_stop_loss_action("600001", cost_price=24.50, current_price=22.0, available_shares=1000, total_shares=1000)
     assert risk["trigger"] is True
     assert risk["mode"] == "INTRADAY_MARKET_ORDER"
 

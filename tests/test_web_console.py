@@ -331,6 +331,7 @@ def test_web_tab3_check_ticker_hydration_and_manual_predict_flag(monkeypatch, tm
 
     monkeypatch.setattr(pred_mod, "run_cross_sectional_prediction", _fake_predict)
     monkeypatch.setattr(settings, "ENABLE_TOP20_CHIP_FLOW", True)
+    monkeypatch.setattr(settings, "ALLOW_CHINEXT", True)
 
     root = Path(__file__).resolve().parent.parent
     at = AppTest.from_file(str(root / "src" / "web" / "app.py"), default_timeout=15)

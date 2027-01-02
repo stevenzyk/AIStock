@@ -8,8 +8,15 @@ import pandas as pd
 from src.config import get_settings
 
 _ST_NAME_RE = re.compile(r"(?:ST|\*ST|退|PT)", re.IGNORECASE)
-_ALLOWED_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003", "300", "301")
+_MAINBOARD_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003")
+_CHINEXT_PREFIXES = ("300", "301")
+_ALLOWED_PREFIXES = _MAINBOARD_PREFIXES + _CHINEXT_PREFIXES
 _FINANCIAL_DEBT_EXEMPT_INDUSTRIES = frozenset({"银行", "非银金融"})
+
+
+def _allowed_prefixes(settings=None) -> tuple[str, ...]:
+    s = settings or get_settings()
+    return (_MAINBOARD_PREFIXES + _CHINEXT_PREFIXES) if bool(getattr(s, "ALLOW_CHINEXT", False)) else _MAINBOARD_PREFIXES
 
 
 def _is_financial_debt_exempt(industry: Any) -> bool:
@@ -70,9 +77,9 @@ def _gate_masks(df: pd.DataFrame, settings=None) -> Dict[str, pd.Series]:
     strict_fin = bool(getattr(settings, "STRICT_MISSING_FINANCIALS", True))
     idx = df.index
 
-    # 门禁 0: 交易板块准入（沪深主板 + 创业板）
+    # 门禁 0: 交易板块准入（默认仅沪深主板，可通过 ALLOW_CHINEXT=true 开启创业板）
     codes = df["code"].astype(str).str.split(".").str[0].str.strip()
-    g0 = codes.str.startswith(_ALLOWED_PREFIXES)
+    g0 = codes.str.startswith(_allowed_prefixes(settings))
 
     # 门禁 1: 股价 <= 30.0 元（>0）
     price_col = pd.to_numeric(df.get("price", df.get("close")), errors="coerce")
@@ -250,8 +257,16 @@ def check_hard_filters(row: Dict[str, Any], settings=None) -> Dict[str, Any]:
         })
 
     # 0. 板块
-    b_ok = code.startswith(_ALLOWED_PREFIXES)
-    _add("板块准入", "board", "沪主板/深主板/创业板", board, "pass" if b_ok else "fail", "" if b_ok else f"{board}需50万门槛或非A股主板")
+    allow_chi = bool(getattr(settings, "ALLOW_CHINEXT", False))
+    b_ok = code.startswith(_allowed_prefixes(settings))
+    board_thr = "沪主板/深主板/创业板" if allow_chi else "沪主板/深主板"
+    if b_ok:
+        b_reason = ""
+    elif board == "创业板" and not allow_chi:
+        b_reason = "当前主线策略仅准入沪深主板(ALLOW_CHINEXT=false)"
+    else:
+        b_reason = f"{board}需50万门槛或非A股主板"
+    _add("板块准入", "board", board_thr, board, "pass" if b_ok else "fail", b_reason)
 
     # 1. 股价上限
     p_raw = row.get("price", row.get("close"))
